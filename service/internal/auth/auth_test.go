@@ -30,13 +30,17 @@ type testProvider struct {
 	signKey  jwk.Key // private, kid set
 	audience string
 
-	down        atomic.Bool   // discovery 503s while set
-	stall       chan struct{} // if non-nil, discovery blocks until closed
-	discoveries atomic.Int32  // discovery requests served
-	refuseKeys  atomic.Int32  // this many key requests get a 429
+	down        atomic.Bool             // discovery 503s while set
+	stall       chan struct{}           // if non-nil, discovery blocks until closed
+	discoveries atomic.Int32            // discovery requests served
+	refuseKeys  atomic.Int32            // this many key requests get a 429
+	keys        atomic.Pointer[jwk.Set] // the public set the JWKS endpoint serves
+	hangKeys    atomic.Bool             // key requests block until the client gives up
 }
 
-func newTestProvider(t *testing.T) *testProvider {
+// rotate swaps in a new signing key; the JWKS endpoint serves only its public
+// half. signKey is not atomic: call it only from the test goroutine.
+func (tp *testProvider) rotate(t *testing.T, kid string) {
 	t.Helper()
 	raw, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
@@ -46,7 +50,7 @@ func newTestProvider(t *testing.T) *testProvider {
 	if err != nil {
 		t.Fatalf("jwk from raw: %v", err)
 	}
-	_ = priv.Set(jwk.KeyIDKey, "test-key-1")
+	_ = priv.Set(jwk.KeyIDKey, kid)
 	_ = priv.Set(jwk.AlgorithmKey, jwa.RS256)
 	pub, err := priv.PublicKey()
 	if err != nil {
@@ -54,8 +58,14 @@ func newTestProvider(t *testing.T) *testProvider {
 	}
 	pubSet := jwk.NewSet()
 	_ = pubSet.AddKey(pub)
+	tp.signKey = priv
+	tp.keys.Store(&pubSet)
+}
 
-	tp := &testProvider{signKey: priv, audience: "encounter-builder-web"}
+func newTestProvider(t *testing.T) *testProvider {
+	t.Helper()
+	tp := &testProvider{audience: "encounter-builder-web"}
+	tp.rotate(t, "test-key-1")
 	mux := http.NewServeMux()
 	mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, r *http.Request) {
 		tp.discoveries.Add(1)
@@ -76,11 +86,15 @@ func newTestProvider(t *testing.T) *testProvider {
 		})
 	})
 	mux.HandleFunc("/oauth/discovery/keys", func(w http.ResponseWriter, r *http.Request) {
+		if tp.hangKeys.Load() {
+			<-r.Context().Done()
+			return
+		}
 		if tp.refuseKeys.Add(-1) >= 0 {
 			w.WriteHeader(http.StatusTooManyRequests)
 			return
 		}
-		_ = json.NewEncoder(w).Encode(pubSet)
+		_ = json.NewEncoder(w).Encode(*tp.keys.Load())
 	})
 	tp.server = httptest.NewServer(mux)
 	tp.issuer = tp.server.URL
@@ -264,6 +278,60 @@ func TestVerify_KeyFetchRefused(t *testing.T) {
 	}
 }
 
+// With the cache empty after a failed first fetch, the interim keys are fetched
+// again once interimTTL passes, so a rotation is seen without a cold start.
+// Time passes by backdating interimAt (the test holds no request, so no sem).
+func TestVerify_InterimKeysRefetched(t *testing.T) {
+	tp := newTestProvider(t)
+	defer tp.close()
+	tp.refuseKeys.Store(1) // the startup Refresh fails; the cache stays empty
+	v := tp.verifier(t)
+	if _, err := v.Verify(context.Background(), tp.mint(t, nil)); err != nil {
+		t.Fatalf("first: %v", err)
+	}
+	expire := func() { v.interimAt = time.Now().Add(-interimTTL - time.Second) }
+
+	tp.rotate(t, "test-key-2")
+	raw := tp.mint(t, nil)
+	if _, err := v.Verify(context.Background(), raw); err == nil {
+		t.Fatal("new key accepted before interimTTL passed")
+	}
+	expire()
+	if _, err := v.Verify(context.Background(), raw); err != nil {
+		t.Fatalf("after interimTTL: %v", err)
+	}
+
+	expire()
+	tp.refuseKeys.Store(1000)
+	if _, err := v.Verify(context.Background(), raw); err != nil {
+		t.Fatalf("refetch refused: %v", err)
+	}
+	if age := time.Since(v.interimAt); age < interimTTL-interimRetry || age > interimTTL-interimRetry+time.Minute {
+		t.Fatalf("after a failed refetch interimAt is %v old, want a retry in about %v", age, interimRetry)
+	}
+
+	tp.refuseKeys.Store(0)
+	empty := jwk.NewSet()
+	good := tp.keys.Swap(&empty)
+	expire()
+	if _, err := v.Verify(context.Background(), raw); err != nil {
+		t.Fatalf("an empty JWKS replaced the keys: %v", err)
+	}
+	tp.keys.Store(good)
+
+	// A caller whose own ctx ends mid-fetch doesn't back off the refetch for everyone.
+	expire()
+	tp.hangKeys.Store(true)
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if _, err := v.fetchKeys(ctx); err != nil || ctx.Err() == nil {
+		t.Fatalf("fetchKeys = %v, ctx = %v; want the old keys after the caller's deadline", err, ctx.Err())
+	}
+	if time.Since(v.interimAt) < interimTTL {
+		t.Fatal("a cancelled caller reset interimAt")
+	}
+}
+
 // A provider that accepts the connection and never answers. The caller's ctx has
 // no deadline here, as in the cache's background refresh, so only the client's
 // own timeout can end the fetch.
@@ -342,6 +410,23 @@ func TestVerify_WaiterHonoursOwnContext(t *testing.T) {
 	}
 	if d := time.Since(start); d > time.Second {
 		t.Fatalf("waiter took %v; it should give up on its own 50ms ctx", d)
+	}
+}
+
+// An empty JWKS in the cache is no keys at all: Verify falls through to the
+// interim fetch instead of rejecting every token.
+func TestVerify_EmptyCachedJWKS(t *testing.T) {
+	tp := newTestProvider(t)
+	defer tp.close()
+	empty := jwk.NewSet()
+	good := tp.keys.Swap(&empty)
+	v := tp.verifier(t) // the startup Refresh caches the empty set
+	if _, err := v.Verify(context.Background(), tp.mint(t, nil)); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("empty JWKS: %v, want ErrUnavailable", err)
+	}
+	tp.keys.Store(good)
+	if _, err := v.Verify(context.Background(), tp.mint(t, nil)); err != nil {
+		t.Fatalf("Verify: %v", err)
 	}
 }
 

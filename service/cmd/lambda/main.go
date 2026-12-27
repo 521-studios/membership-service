@@ -39,13 +39,15 @@ func main() {
 	if err != nil {
 		log.Fatalf("startup: aws config: %v", err)
 	}
-	verifier, err := auth.NewVerifier(ctx, auth.Config{Issuer: issuer})
-	if err != nil {
-		log.Fatalf("startup: verifier: %v", err)
-	}
+	// The secret first: its reads are fatal, the issuer's are not, so the
+	// issuer's slow startup fetches must not eat their time.
 	origin, err := originVerify(ctx, secretsmanager.NewFromConfig(awsCfg), os.Getenv("ORIGIN_VERIFY_SECRET_ID"))
 	if err != nil {
 		log.Fatalf("startup: %v", err)
+	}
+	verifier, err := auth.NewVerifier(ctx, auth.Config{Issuer: issuer})
+	if err != nil {
+		log.Fatalf("startup: verifier: %v", err)
 	}
 	h, err := api.New(
 		origin,

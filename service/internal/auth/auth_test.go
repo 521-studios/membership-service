@@ -421,6 +421,9 @@ func TestVerify_EmptyCachedJWKS(t *testing.T) {
 	empty := jwk.NewSet()
 	good := tp.keys.Swap(&empty)
 	v := tp.verifier(t) // the startup Refresh caches the empty set
+	if _, err := v.Verify(context.Background(), tp.mint(t, nil)); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("empty JWKS: %v, want ErrUnavailable", err)
+	}
 	tp.keys.Store(good)
 	if _, err := v.Verify(context.Background(), tp.mint(t, nil)); err != nil {
 		t.Fatalf("Verify: %v", err)

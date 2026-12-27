@@ -24,7 +24,6 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 )
 
-// MaxTxItems is DynamoDB's limit on one transaction.
 const MaxTxItems = 100
 
 const (
@@ -39,6 +38,8 @@ var (
 	ErrTooManyItems = errors.New("store: change needs more than 100 transaction items")
 	// ErrUnprocessed: a BatchGet still had keys left after its retries.
 	ErrUnprocessed = errors.New("store: batch read left keys unprocessed")
+	// ErrContended: other sends kept landing first, putAttempts times.
+	ErrContended = errors.New("store: game still contended")
 )
 
 // StaleError: the stored game has a higher version than the one sent.
@@ -64,7 +65,6 @@ type Game struct {
 	Characters []Character
 }
 
-// Member: sub is the GM or owns a character.
 func (g *Game) Member(sub string) bool {
 	if g.GMSub == sub {
 		return true
@@ -117,7 +117,6 @@ type Profile struct {
 	UserID   *int64 // the lets-roll integer, if any
 }
 
-// DB is the DynamoDB calls the store makes.
 type DB interface {
 	GetItem(context.Context, *dynamodb.GetItemInput, ...func(*dynamodb.Options)) (*dynamodb.GetItemOutput, error)
 	PutItem(context.Context, *dynamodb.PutItemInput, ...func(*dynamodb.Options)) (*dynamodb.PutItemOutput, error)
@@ -199,11 +198,13 @@ func parseGame(item map[string]types.AttributeValue) (Game, error) {
 	return g, nil
 }
 
-// Game returns the stored game; ok is false if there is none.
 func (s *Store) Game(ctx context.Context, id string) (g Game, ok bool, err error) {
 	out, err := s.DB.GetItem(ctx, &dynamodb.GetItemInput{TableName: &s.Table, Key: metaKey(id), ConsistentRead: aws.Bool(true)})
-	if err != nil || out.Item == nil {
-		return Game{}, false, err
+	if err != nil {
+		return Game{}, false, fmt.Errorf("store: read game %s: %w", id, err)
+	}
+	if out.Item == nil {
+		return Game{}, false, nil
 	}
 	g, err = parseGame(out.Item)
 	return g, err == nil, err
@@ -225,53 +226,96 @@ func (s *Store) Put(ctx context.Context, g Game, people []Profile) (written bool
 		return false, err
 	}
 	for range putAttempts {
-		old, exists, err := s.Game(ctx, g.ID)
-		if err != nil {
+		done, err := s.tryPut(ctx, g, newItem, people)
+		switch {
+		case errors.Is(err, errRepeat):
+			return false, nil
+		case err != nil:
 			return false, err
+		case done:
+			return true, nil
 		}
-		if exists && old.Version >= g.Version {
-			if old.Version == g.Version {
-				return false, nil
-			}
-			return false, &StaleError{Stored: old.Version}
-		}
-		tx := []types.TransactWriteItem{{Put: &types.Put{TableName: &s.Table, Item: newItem}}}
-		if exists {
-			tx[0].Put.ConditionExpression = aws.String("version = :read")
-			tx[0].Put.ExpressionAttributeValues = map[string]types.AttributeValue{":read": &types.AttributeValueMemberN{Value: strconv.FormatInt(old.Version, 10)}}
-		} else {
-			tx[0].Put.ConditionExpression = aws.String("attribute_not_exists(pk)")
-		}
-		was, now := old.members(), g.members()
-		if !exists {
-			was = map[string]bool{}
-		}
-		for sub := range now {
-			if !was[sub] {
-				tx = append(tx, types.TransactWriteItem{Put: &types.Put{TableName: &s.Table, Item: mineKey(sub, g.ID)}})
-			}
-		}
-		for sub := range was {
-			if !now[sub] {
-				tx = append(tx, types.TransactWriteItem{Delete: &types.Delete{TableName: &s.Table, Key: mineKey(sub, g.ID)}})
-			}
-		}
-		if len(tx) > MaxTxItems {
-			return false, ErrTooManyItems
-		}
-		for _, p := range people {
-			if err := s.putProfile(ctx, p); err != nil {
-				return false, err
-			}
-		}
-		_, err = s.DB.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{TransactItems: tx})
-		var cancelled *types.TransactionCanceledException
-		if !errors.As(err, &cancelled) {
-			return err == nil, err
-		}
-		// Another send landed between the read and the write: read again.
 	}
-	return false, fmt.Errorf("store: game %s: still contended after %d attempts", g.ID, putAttempts)
+	return false, fmt.Errorf("game %s after %d attempts: %w", g.ID, putAttempts, ErrContended)
+}
+
+// errRepeat is tryPut's "same version, nothing to do".
+var errRepeat = errors.New("repeat")
+
+// tryPut makes one attempt. done is false only when another send landed
+// between the read and the write, so the caller should read again.
+func (s *Store) tryPut(ctx context.Context, g Game, newItem map[string]types.AttributeValue, people []Profile) (done bool, err error) {
+	old, exists, err := s.Game(ctx, g.ID)
+	if err != nil {
+		return true, err
+	}
+	if exists && old.Version >= g.Version {
+		if old.Version == g.Version {
+			return true, errRepeat
+		}
+		return true, &StaleError{Stored: old.Version}
+	}
+	tx := s.putTx(g, newItem, old, exists)
+	if len(tx) > MaxTxItems {
+		return true, ErrTooManyItems
+	}
+	for _, p := range people {
+		if err := s.putProfile(ctx, p); err != nil {
+			return true, err
+		}
+	}
+	_, err = s.DB.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{TransactItems: tx})
+	if lostRace(err) {
+		return false, nil
+	}
+	if err != nil {
+		return true, fmt.Errorf("store: write game %s: %w", g.ID, err)
+	}
+	return true, nil
+}
+
+// putTx is the META put, conditional on the version read (or on there
+// being none), plus a my-games put or delete for each member who joined or
+// left.
+func (s *Store) putTx(g Game, newItem map[string]types.AttributeValue, old Game, exists bool) []types.TransactWriteItem {
+	meta := &types.Put{TableName: &s.Table, Item: newItem, ConditionExpression: aws.String("attribute_not_exists(pk)")}
+	was := map[string]bool{}
+	if exists {
+		meta.ConditionExpression = aws.String("version = :read")
+		meta.ExpressionAttributeValues = map[string]types.AttributeValue{":read": &types.AttributeValueMemberN{Value: strconv.FormatInt(old.Version, 10)}}
+		was = old.members()
+	}
+	now := g.members()
+	tx := []types.TransactWriteItem{{Put: meta}}
+	for sub := range now {
+		if !was[sub] {
+			tx = append(tx, types.TransactWriteItem{Put: &types.Put{TableName: &s.Table, Item: mineKey(sub, g.ID)}})
+		}
+	}
+	for sub := range was {
+		if !now[sub] {
+			tx = append(tx, types.TransactWriteItem{Delete: &types.Delete{TableName: &s.Table, Key: mineKey(sub, g.ID)}})
+		}
+	}
+	return tx
+}
+
+// lostRace: the transaction was cancelled only because another write got
+// there first (the META condition, or a conflicting transaction). Any other
+// reason, throttling included, is an error for the caller.
+func lostRace(err error) bool {
+	var c *types.TransactionCanceledException
+	if !errors.As(err, &c) || len(c.CancellationReasons) == 0 {
+		return false
+	}
+	for _, r := range c.CancellationReasons {
+		switch aws.ToString(r.Code) {
+		case "None", "ConditionalCheckFailed", "TransactionConflict":
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Store) putProfile(ctx context.Context, p Profile) error {
@@ -280,8 +324,10 @@ func (s *Store) putProfile(ctx context.Context, p Profile) error {
 	if p.UserID != nil {
 		item["user_id"] = &types.AttributeValueMemberN{Value: strconv.FormatInt(*p.UserID, 10)}
 	}
-	_, err := s.DB.PutItem(ctx, &dynamodb.PutItemInput{TableName: &s.Table, Item: item})
-	return err
+	if _, err := s.DB.PutItem(ctx, &dynamodb.PutItemInput{TableName: &s.Table, Item: item}); err != nil {
+		return fmt.Errorf("store: write profile %s: %w", p.Sub, err)
+	}
+	return nil
 }
 
 // Profiles returns the stored profiles of subs, by sub. A sub with no
@@ -320,28 +366,9 @@ func (s *Store) Profiles(ctx context.Context, subs []string) (map[string]Profile
 // is checked again after it is read, because a Put can land between the
 // "my games" query and the read of the game.
 func (s *Store) Games(ctx context.Context, sub string) ([]Game, error) {
-	var keys []map[string]types.AttributeValue
-	in := &dynamodb.QueryInput{
-		TableName:              &s.Table,
-		KeyConditionExpression: aws.String("pk = :pk AND begins_with(sk, :g)"),
-		ExpressionAttributeValues: map[string]types.AttributeValue{
-			":pk": str("USER#" + sub), ":g": str("GAME#"),
-		},
-		ConsistentRead: aws.Bool(true),
-	}
-	for {
-		out, err := s.DB.Query(ctx, in)
-		if err != nil {
-			return nil, err
-		}
-		for _, it := range out.Items {
-			sk, _ := getS(it, "sk")
-			keys = append(keys, metaKey(strings.TrimPrefix(sk, "GAME#")))
-		}
-		if len(out.LastEvaluatedKey) == 0 {
-			break
-		}
-		in.ExclusiveStartKey = out.LastEvaluatedKey
+	keys, err := s.myGameKeys(ctx, sub)
+	if err != nil {
+		return nil, err
 	}
 	items, err := s.batchGet(ctx, keys)
 	if err != nil {
@@ -361,35 +388,73 @@ func (s *Store) Games(ctx context.Context, sub string) ([]Game, error) {
 	return games, nil
 }
 
-// batchGet reads keys consistently, 100 at a time, retrying
-// UnprocessedKeys. It never returns a partial result as complete.
+// myGameKeys returns the META key of every game in sub's "my games".
+func (s *Store) myGameKeys(ctx context.Context, sub string) ([]map[string]types.AttributeValue, error) {
+	var keys []map[string]types.AttributeValue
+	in := &dynamodb.QueryInput{
+		TableName:              &s.Table,
+		KeyConditionExpression: aws.String("pk = :pk AND begins_with(sk, :g)"),
+		ExpressionAttributeValues: map[string]types.AttributeValue{
+			":pk": str("USER#" + sub), ":g": str("GAME#"),
+		},
+		ConsistentRead: aws.Bool(true),
+	}
+	for {
+		out, err := s.DB.Query(ctx, in)
+		if err != nil {
+			return nil, fmt.Errorf("store: list games of %s: %w", sub, err)
+		}
+		for _, it := range out.Items {
+			sk, _ := getS(it, "sk")
+			keys = append(keys, metaKey(strings.TrimPrefix(sk, "GAME#")))
+		}
+		if len(out.LastEvaluatedKey) == 0 {
+			return keys, nil
+		}
+		in.ExclusiveStartKey = out.LastEvaluatedKey
+	}
+}
+
+// batchGet reads keys consistently, 100 at a time. It never returns a
+// partial result as complete.
 func (s *Store) batchGet(ctx context.Context, keys []map[string]types.AttributeValue) ([]map[string]types.AttributeValue, error) {
+	var items []map[string]types.AttributeValue
+	for len(keys) > 0 {
+		n := min(len(keys), batchKeys)
+		got, err := s.getChunk(ctx, keys[:n])
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, got...)
+		keys = keys[n:]
+	}
+	return items, nil
+}
+
+// getChunk reads up to 100 keys, retrying UnprocessedKeys with backoff.
+func (s *Store) getChunk(ctx context.Context, keys []map[string]types.AttributeValue) ([]map[string]types.AttributeValue, error) {
 	sleep := s.Sleep
 	if sleep == nil {
 		sleep = time.Sleep
 	}
 	var items []map[string]types.AttributeValue
-	for len(keys) > 0 {
-		n := min(len(keys), batchKeys)
-		pending := map[string]types.KeysAndAttributes{s.Table: {Keys: keys[:n], ConsistentRead: aws.Bool(true)}}
-		keys = keys[n:]
-		for attempt := 0; len(pending) > 0; attempt++ {
-			if attempt == batchAttempts {
-				return nil, ErrUnprocessed
-			}
-			if attempt > 0 {
-				sleep(time.Duration(attempt*attempt) * 25 * time.Millisecond)
-				if err := ctx.Err(); err != nil {
-					return nil, err
-				}
-			}
-			out, err := s.DB.BatchGetItem(ctx, &dynamodb.BatchGetItemInput{RequestItems: pending})
-			if err != nil {
+	pending := map[string]types.KeysAndAttributes{s.Table: {Keys: keys, ConsistentRead: aws.Bool(true)}}
+	for attempt := range batchAttempts {
+		if attempt > 0 {
+			sleep(time.Duration(attempt*attempt) * 25 * time.Millisecond)
+			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			items = append(items, out.Responses[s.Table]...)
-			pending = out.UnprocessedKeys
+		}
+		out, err := s.DB.BatchGetItem(ctx, &dynamodb.BatchGetItemInput{RequestItems: pending})
+		if err != nil {
+			return nil, fmt.Errorf("store: batch read: %w", err)
+		}
+		items = append(items, out.Responses[s.Table]...)
+		pending = out.UnprocessedKeys
+		if len(pending) == 0 {
+			return items, nil
 		}
 	}
-	return items, nil
+	return nil, ErrUnprocessed
 }

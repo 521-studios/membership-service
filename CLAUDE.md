@@ -13,6 +13,8 @@ service/internal/store   one DynamoDB table: GAME#<id>/META (characters as JSON)
 .reviewers/              review-loop roster (Go set from dice-service)
 .githooks/pre-commit     gofmt gate (`git config core.hooksPath .githooks`)
 .github/workflows/ci.yml gofmt, vet, test -race
+.github/workflows/deploy.yml staging applies on merge to main; production by manual dispatch (Devon). No `environment:`: the deploy roles trust main only
+terraform/               Lambda (arm64) + Function URL, table membership-service-<env> (PITR), origin-verify secret, runtime role under 521-infra's boundary, alarms to 521studios-<env>-alarms
 ```
 
 ## API contract (stage 1)

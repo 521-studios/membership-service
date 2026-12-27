@@ -53,8 +53,11 @@ type Verifier struct {
 
 // interimTTL is how long fetchKeys serves interim before fetching it again, the
 // cache's own refresh interval, so a key rotation is seen as soon as it would be
-// with a healthy cache.
-const interimTTL = 15 * time.Minute
+// with a healthy cache. After a failed refetch it tries again interimRetry later.
+const (
+	interimTTL   = 15 * time.Minute
+	interimRetry = time.Minute
+)
 
 // logSink reports the cache's background refresh failures, which jwx
 // otherwise drops.
@@ -220,13 +223,18 @@ func (v *Verifier) fetchKeys(ctx context.Context) (jwk.Set, error) {
 	defer func() { <-v.sem }()
 	if v.interim == nil || time.Since(v.interimAt) > interimTTL {
 		set, err := fetchJWKS(ctx, v.httpClient, jwksURL)
+		if err == nil && set.Len() == 0 {
+			err = errors.New("auth: JWKS has no keys")
+		}
 		switch {
 		case err == nil:
 			v.interim, v.interimAt = set, time.Now()
 		case v.interim == nil:
 			return nil, err
-		default: // keep the keys we have and try again a TTL later, not on every request
-			v.interimAt = time.Now()
+		default: // keep the keys we have; back off unless only this caller ran out of time
+			if ctx.Err() == nil {
+				v.interimAt = time.Now().Add(interimRetry - interimTTL)
+			}
 			slog.Warn("auth: JWKS refetch failed; keeping the previous keys", "jwks", jwksURL, "err", err)
 		}
 	}

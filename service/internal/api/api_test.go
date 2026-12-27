@@ -1,10 +1,12 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -390,5 +392,25 @@ func TestNoStoreAndOriginGate(t *testing.T) {
 		if w.Code != tc.status || w.Header().Get("Cache-Control") != "no-store" {
 			t.Errorf("%q %s: %d, Cache-Control %q", tc.origin, tc.target, w.Code, w.Header().Get("Cache-Control"))
 		}
+	}
+}
+
+// A wrong origin value is logged with the path, quoted, and never the value.
+func TestOriginGateLog(t *testing.T) {
+	var buf bytes.Buffer
+	defer log.SetOutput(log.Writer())
+	log.SetOutput(&buf)
+	h, err := New([]string{"s3cret-old", "s3cret-new"}, auth.Services{}, &memStore{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, origin := range []string{"", "s3cret-wrong"} {
+		r := httptest.NewRequest("GET", "/api/membership/x%0Aforged", nil)
+		r.Header.Set(OriginVerifyHeader, origin)
+		h.ServeHTTP(httptest.NewRecorder(), r)
+	}
+	got := buf.String()
+	if strings.Count(got, "did not match") != 1 || strings.Contains(got, "s3cret") || strings.Count(got, "\n") != 1 {
+		t.Fatalf("log = %q, want one quoted line without the secret", got)
 	}
 }

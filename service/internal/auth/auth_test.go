@@ -35,6 +35,7 @@ type testProvider struct {
 	discoveries atomic.Int32            // discovery requests served
 	refuseKeys  atomic.Int32            // this many key requests get a 429
 	keys        atomic.Pointer[jwk.Set] // the public set the JWKS endpoint serves
+	hangKeys    atomic.Bool             // key requests block until the client gives up
 }
 
 // rotate swaps in a new signing key; the JWKS endpoint serves only its public
@@ -85,6 +86,10 @@ func newTestProvider(t *testing.T) *testProvider {
 		})
 	})
 	mux.HandleFunc("/oauth/discovery/keys", func(w http.ResponseWriter, r *http.Request) {
+		if tp.hangKeys.Load() {
+			<-r.Context().Done()
+			return
+		}
 		if tp.refuseKeys.Add(-1) >= 0 {
 			w.WriteHeader(http.StatusTooManyRequests)
 			return
@@ -296,14 +301,25 @@ func TestVerify_InterimKeysRefetched(t *testing.T) {
 		t.Fatalf("after interimTTL: %v", err)
 	}
 
-	// A failed refetch keeps the keys it has, and waits a TTL before the next try.
 	expire()
 	tp.refuseKeys.Store(1000)
 	if _, err := v.Verify(context.Background(), raw); err != nil {
 		t.Fatalf("refetch refused: %v", err)
 	}
-	if time.Since(v.interimAt) > time.Minute {
-		t.Fatal("a failed refetch did not reset interimAt")
+	if age := time.Since(v.interimAt); age < interimTTL-interimRetry || age > interimTTL-interimRetry+time.Minute {
+		t.Fatalf("after a failed refetch interimAt is %v old, want a retry in about %v", age, interimRetry)
+	}
+
+	// A caller whose own ctx ends mid-fetch doesn't back off the refetch for everyone.
+	expire()
+	tp.hangKeys.Store(true)
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if _, err := v.fetchKeys(ctx); err != nil || ctx.Err() == nil {
+		t.Fatalf("fetchKeys = %v, ctx = %v; want the old keys after the caller's deadline", err, ctx.Err())
+	}
+	if time.Since(v.interimAt) < interimTTL {
+		t.Fatal("a cancelled caller reset interimAt")
 	}
 }
 

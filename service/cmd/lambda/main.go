@@ -9,6 +9,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"os"
 	"strings"
@@ -42,8 +43,12 @@ func main() {
 	if err != nil {
 		log.Fatalf("startup: verifier: %v", err)
 	}
+	origin, err := originVerify(ctx, secretsmanager.NewFromConfig(awsCfg), os.Getenv("ORIGIN_VERIFY_SECRET_ID"))
+	if err != nil {
+		log.Fatalf("startup: %v", err)
+	}
 	h, err := api.New(
-		originVerify(ctx, secretsmanager.NewFromConfig(awsCfg)),
+		origin,
 		auth.Services{Verifier: verifier, Audience: "membership-" + env + "-svc"},
 		&store.Store{DB: dynamodb.NewFromConfig(awsCfg), Table: table},
 	)
@@ -53,12 +58,15 @@ func main() {
 	lambda.Start(httpadapter.NewV2(h).ProxyWithContext)
 }
 
+type secretGetter interface {
+	GetSecretValue(context.Context, *secretsmanager.GetSecretValueInput, ...func(*secretsmanager.Options)) (*secretsmanager.GetSecretValueOutput, error)
+}
+
 // originVerify reads the CloudFront origin secret's current value and,
 // during a rotation, its previous one, so CloudFront can switch without 403s.
-func originVerify(ctx context.Context, sm *secretsmanager.Client) []string {
-	id := os.Getenv("ORIGIN_VERIFY_SECRET_ID")
+func originVerify(ctx context.Context, sm secretGetter, id string) ([]string, error) {
 	if id == "" {
-		log.Fatal("startup: ORIGIN_VERIFY_SECRET_ID is required")
+		return nil, errors.New("ORIGIN_VERIFY_SECRET_ID is required")
 	}
 	var values []string
 	for _, stage := range []string{"AWSCURRENT", "AWSPREVIOUS"} {
@@ -67,10 +75,12 @@ func originVerify(ctx context.Context, sm *secretsmanager.Client) []string {
 		switch {
 		case stage == "AWSPREVIOUS" && errors.As(err, &notFound): // never rotated
 		case err != nil:
-			log.Fatalf("startup: origin-verify secret %s: %v", stage, err)
+			return nil, fmt.Errorf("origin-verify secret %s: %w", stage, err)
 		case sec.SecretString != nil && strings.TrimSpace(*sec.SecretString) != "":
 			values = append(values, *sec.SecretString)
+		case stage == "AWSCURRENT":
+			return nil, errors.New("origin-verify secret AWSCURRENT is empty")
 		}
 	}
-	return values // api.New refuses an empty list
+	return values, nil
 }

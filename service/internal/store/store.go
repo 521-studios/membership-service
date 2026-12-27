@@ -259,10 +259,8 @@ func (s *Store) tryPut(ctx context.Context, g Game, newItem map[string]types.Att
 	if len(tx) > MaxTxItems {
 		return true, ErrTooManyItems
 	}
-	for _, p := range people {
-		if err := s.putProfile(ctx, p); err != nil {
-			return true, err
-		}
+	if err := s.putProfiles(ctx, people); err != nil {
+		return true, err
 	}
 	_, err = s.DB.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{TransactItems: tx})
 	if lostRace(err) {
@@ -316,6 +314,15 @@ func lostRace(err error) bool {
 		}
 	}
 	return true
+}
+
+func (s *Store) putProfiles(ctx context.Context, people []Profile) error {
+	for _, p := range people {
+		if err := s.putProfile(ctx, p); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Store) putProfile(ctx context.Context, p Profile) error {
@@ -415,6 +422,14 @@ func (s *Store) myGameKeys(ctx context.Context, sub string) ([]map[string]types.
 	}
 }
 
+func (s *Store) sleep(d time.Duration) {
+	if s.Sleep == nil {
+		time.Sleep(d)
+		return
+	}
+	s.Sleep(d)
+}
+
 // batchGet reads keys consistently, 100 at a time. It never returns a
 // partial result as complete.
 func (s *Store) batchGet(ctx context.Context, keys []map[string]types.AttributeValue) ([]map[string]types.AttributeValue, error) {
@@ -433,15 +448,11 @@ func (s *Store) batchGet(ctx context.Context, keys []map[string]types.AttributeV
 
 // getChunk reads up to 100 keys, retrying UnprocessedKeys with backoff.
 func (s *Store) getChunk(ctx context.Context, keys []map[string]types.AttributeValue) ([]map[string]types.AttributeValue, error) {
-	sleep := s.Sleep
-	if sleep == nil {
-		sleep = time.Sleep
-	}
 	var items []map[string]types.AttributeValue
 	pending := map[string]types.KeysAndAttributes{s.Table: {Keys: keys, ConsistentRead: aws.Bool(true)}}
 	for attempt := range batchAttempts {
 		if attempt > 0 {
-			sleep(time.Duration(attempt*attempt) * 25 * time.Millisecond)
+			s.sleep(time.Duration(attempt*attempt) * 25 * time.Millisecond)
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}

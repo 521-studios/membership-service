@@ -27,7 +27,7 @@ type fake struct {
 	batchSizes  []int            // keys per BatchGetItem call
 	txSizes     []int            // items per transaction
 	queryPage   int              // >0: Query returns pages of this many
-	cancel      string           // non-empty: every transaction is cancelled with this reason
+	cancel      string           // non-empty: every transaction is cancelled, this reason on its last item
 	fail        map[string]error // by operation name: that call fails
 	calls       map[string]int
 }
@@ -160,7 +160,7 @@ func (f *fake) TransactWriteItems(_ context.Context, in *dynamodb.TransactWriteI
 	}
 	f.txSizes = append(f.txSizes, len(in.TransactItems))
 	if f.cancel != "" {
-		return nil, cancelled(len(in.TransactItems), 0, f.cancel)
+		return nil, cancelled(len(in.TransactItems), len(in.TransactItems)-1, f.cancel)
 	}
 	for i, it := range in.TransactItems {
 		if it.Put != nil && !f.holds(it.Put) {
@@ -499,7 +499,7 @@ func TestPutCancelReasons(t *testing.T) {
 	} {
 		f := newFake()
 		s := newStore(f)
-		f.cancel = tc.code
+		f.cancel = tc.code // on the my-games put, not META: every reason is read
 		written, err := s.Put(context.Background(), game("1", 1, "gm"), nil)
 		var c *types.TransactionCanceledException
 		switch {

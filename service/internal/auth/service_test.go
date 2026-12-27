@@ -34,7 +34,11 @@ func TestServicesClient(t *testing.T) {
 		{"garbage", "nope", "mem:read", refused},
 		{"other audience", mint("dice-test-svc", "mem:read", 5*time.Minute), "mem:read", refused},
 		{"no exp", tp.mintNoExp(t, "membership-test-svc"), "mem:read", refused},
-		{"lives too long", mint("membership-test-svc", "mem:read", time.Hour), "mem:read", refused},
+		{"lives too long", mint("membership-test-svc", "mem:read", 6*time.Minute), "mem:read", refused},
+		{"scope is a whole word", mint("membership-test-svc", "mem:readonly xmem:read", 5*time.Minute), "mem:read", scoped},
+		{"no sub", tp.mint(t, func(b *jwt.Builder) *jwt.Builder {
+			return b.Subject("").Audience([]string{"membership-test-svc"}).Expiration(time.Now().Add(time.Minute)).Claim("scope", "mem:read")
+		}), "mem:read", refused},
 		{"expired", mint("membership-test-svc", "mem:read", -time.Hour), "mem:read", refused},
 	} {
 		r := httptest.NewRequest("GET", "/api/membership/games", nil)
@@ -58,7 +62,24 @@ func TestServicesClient(t *testing.T) {
 			}
 		}
 	}
-	if _, err := (Services{}).Client(httptest.NewRequest("GET", "/", nil), "mem:read"); !errors.Is(err, ErrUnauthorized) {
-		t.Errorf("unconfigured: %v", err)
+	for _, unconfigured := range []Services{{}, {Verifier: s.Verifier}} {
+		r := httptest.NewRequest("GET", "/", nil)
+		r.Header.Set(ServiceTokenHeader, mint("membership-test-svc", "mem:read", time.Minute))
+		if _, err := unconfigured.Client(r, "mem:read"); !errors.Is(err, ErrUnauthorized) {
+			t.Errorf("unconfigured: %v", err)
+		}
+	}
+}
+
+// An issuer that won't hand out keys leaves the token unjudged: a 500, not a 401.
+func TestServicesClientIssuerDown(t *testing.T) {
+	tp := newTestProvider(t)
+	defer tp.close()
+	tp.refuseKeys.Store(1000)
+	s := Services{Verifier: tp.verifier(t), Audience: "membership-test-svc"}
+	r := httptest.NewRequest("GET", "/", nil)
+	r.Header.Set(ServiceTokenHeader, tp.mint(t, nil))
+	if _, err := s.Client(r, "mem:read"); !errors.Is(err, ErrUnavailable) || errors.Is(err, ErrUnauthorized) {
+		t.Errorf("got %v, want ErrUnavailable only", err)
 	}
 }

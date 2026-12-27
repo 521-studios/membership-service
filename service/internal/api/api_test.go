@@ -18,11 +18,12 @@ import (
 // memStore keeps games by id; err fails every call. Put records what it
 // was given so tests can check validation happened first.
 type memStore struct {
-	games  map[string]store.Game
-	people map[string]store.Profile
-	err    error
-	putErr error
-	puts   int
+	games   map[string]store.Game
+	people  map[string]store.Profile
+	err     error
+	profErr error
+	putErr  error
+	puts    int
 }
 
 func (m *memStore) Game(_ context.Context, id string) (store.Game, bool, error) {
@@ -47,6 +48,9 @@ func (m *memStore) Profiles(_ context.Context, subs []string) (map[string]store.
 			out[s] = p
 		}
 	}
+	if m.profErr != nil {
+		return nil, m.profErr
+	}
 	return out, m.err
 }
 
@@ -54,6 +58,9 @@ func (m *memStore) Put(_ context.Context, g store.Game, people []store.Profile) 
 	m.puts++
 	if m.putErr != nil {
 		return false, m.putErr
+	}
+	if m.games[g.ID].Version == g.Version {
+		return false, nil
 	}
 	m.games[g.ID] = g
 	for _, p := range people {
@@ -221,9 +228,13 @@ func TestStoreErrors(t *testing.T) {
 			t.Errorf("%s: %d %s", target, w.Code, w.Body)
 		}
 	}
+	m.err, m.profErr = nil, errors.New("boom")
+	if w := do(h, "GET", "/api/membership/games/10?on_behalf_of=gm", "read", ""); w.Code != 500 || errorCode(t, w) != "store_error" {
+		t.Errorf("profiles: %d %s", w.Code, w.Body)
+	}
 }
 
-const validPut = `{"name":"Ten","gm_sub":"gm","archived_at":null,"version":4,
+const validPut = `{"name":"Renamed","gm_sub":"gm","archived_at":null,"version":4,
  "characters":[{"id":"1","name":"","owner_sub":"a","position":null},{"id":"2","name":"x","owner_sub":"gm","position":2}],
  "profiles":[{"sub":"gm","username":"g","user_id":7},{"sub":"a","username":""}]}`
 
@@ -234,8 +245,33 @@ func TestPutGame(t *testing.T) {
 		t.Fatalf("%d %s", w.Code, w.Body)
 	}
 	g := m.games["10"]
-	if g.Version != 4 || len(g.Characters) != 2 || g.Characters[0].Position != nil || *m.people["gm"].UserID != 7 {
+	if g.Name != "Renamed" || g.ArchivedAt != nil || g.Version != 4 || len(g.Characters) != 2 || g.Characters[0].Position != nil ||
+		*m.people["gm"].UserID != 7 || m.people["gm"].Username != "g" {
 		t.Errorf("stored %+v %+v", g, m.people)
+	}
+	if w := do(h, "GET", "/api/membership/games?on_behalf_of=gm", "read", ""); !strings.Contains(w.Body.String(), `"name":"Renamed"`) {
+		t.Errorf("list: %s", w.Body)
+	}
+	// The same version again writes nothing.
+	if w := do(h, "PUT", "/api/membership/games/10", "write", validPut); w.Code != 200 || !strings.Contains(w.Body.String(), `"written":false`) {
+		t.Errorf("repeat: %d %s", w.Code, w.Body)
+	}
+	at := strings.Replace(validPut, `"archived_at":null,"version":4`, `"archived_at":"2026-12-01T00:00:00Z","version":5`, 1)
+	if w := do(h, "PUT", "/api/membership/games/10", "write", at); w.Code != 200 || *m.games["10"].ArchivedAt != "2026-12-01T00:00:00Z" {
+		t.Errorf("archive: %d %s %+v", w.Code, w.Body, m.games["10"])
+	}
+	// A GM who owns no character is still a member and still needs a profile.
+	noChar := strings.Replace(validPut, `"owner_sub":"gm"`, `"owner_sub":"a"`, 1)
+	noChar = strings.Replace(noChar, `"version":4`, `"version":6`, 1)
+	if w := do(h, "PUT", "/api/membership/games/10", "write", noChar); w.Code != 200 {
+		t.Errorf("gm owns nothing: %d %s", w.Code, w.Body)
+	}
+	if w := do(h, "GET", "/api/membership/games/10?on_behalf_of=gm", "read", ""); w.Code != 200 || !strings.Contains(w.Body.String(), `"am_gm":true`) {
+		t.Errorf("gm owns nothing, read: %d %s", w.Code, w.Body)
+	}
+	noGMProfile := strings.Replace(noChar, `{"sub":"gm","username":"g","user_id":7},`, ``, 1)
+	if w := do(h, "PUT", "/api/membership/games/10", "write", noGMProfile); w.Code != 400 {
+		t.Errorf("gm owns nothing, no gm profile: %d %s", w.Code, w.Body)
 	}
 }
 
@@ -276,6 +312,11 @@ func TestPutGameValidation(t *testing.T) {
 		"version fractional":  {"", edit(`"version":4`, `"version":4.5`)},
 		"version missing":     {"", edit(`"version":4,`, ``)},
 		"no gm":               {"", edit(`"gm_sub":"gm"`, `"gm_sub":""`)},
+		"blank gm":            {"", edit(`"gm_sub":"gm"`, `"gm_sub":" "`)},
+		"blank owner":         {"", edit(`"owner_sub":"a"`, `"owner_sub":"\t"`)},
+		"blank character id":  {"", edit(`"id":"1"`, `"id":" "`)},
+		"data after the body": {"", validPut + "x"},
+		"a second object":     {"", validPut + "{}"},
 		"no owner":            {"", edit(`"owner_sub":"a"`, `"owner_sub":""`)},
 		"no character id":     {"", edit(`"id":"1"`, `"id":""`)},
 		"duplicate character": {"", edit(`"id":"2"`, `"id":"1"`)},
@@ -302,6 +343,11 @@ func TestPutGameTooLarge(t *testing.T) {
 	if w := do(h, "PUT", "/api/membership/games/10", "write", body); w.Code != 413 || m.puts != 0 {
 		t.Errorf("%d bytes: %d %s", len(body), w.Code, w.Body)
 	}
+	// Padding after a valid body counts toward the cap.
+	body = validPut + strings.Repeat(" ", MaxBody+1-len(validPut))
+	if w := do(h, "PUT", "/api/membership/games/10", "write", body); w.Code != 413 || m.puts != 0 {
+		t.Errorf("padded: %d %s", w.Code, w.Body)
+	}
 	// Exactly the cap is accepted: names may be long.
 	body = edit413(MaxBody)
 	if w := do(h, "PUT", "/api/membership/games/10", "write", body); w.Code != 200 {
@@ -311,8 +357,8 @@ func TestPutGameTooLarge(t *testing.T) {
 
 // edit413 is validPut with a game name long enough to make the body n bytes.
 func edit413(n int) string {
-	pad := n - len(validPut) + len("Ten")
-	return strings.Replace(validPut, `"name":"Ten"`, `"name":"`+strings.Repeat("x", pad)+`"`, 1)
+	pad := n - len(validPut) + len("Renamed")
+	return strings.Replace(validPut, `"name":"Renamed"`, `"name":"`+strings.Repeat("x", pad)+`"`, 1)
 }
 
 func TestNoStoreAndOriginGate(t *testing.T) {

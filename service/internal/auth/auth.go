@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"slices"
@@ -63,9 +64,8 @@ const fetchTimeout = 3 * time.Second
 // OIDC discovery is NOT a fatal startup dependency: a transient provider outage
 // (e.g. lets-roll staging's nightly scale-to-zero) would otherwise crash every
 // Lambda cold start into a 502 at the edge. A startup discovery failure is
-// logged and deferred to the first authed request, which retries; the public
-// /healthz and the SigV4 service-release path never touch the provider. JWKS
-// warming is likewise best-effort.
+// logged and deferred to the first authed request, which retries. JWKS warming
+// is likewise best-effort.
 func NewVerifier(ctx context.Context, cfg Config) (*Verifier, error) {
 	if cfg.Issuer == "" {
 		return nil, errors.New("auth: Issuer is required")
@@ -162,7 +162,7 @@ func discoverJWKS(ctx context.Context, client *http.Client, issuer string) (stri
 	var doc struct {
 		JWKSURI string `json:"jwks_uri"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&doc); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxProviderBody)).Decode(&doc); err != nil {
 		return "", fmt.Errorf("auth: decode discovery: %w", err)
 	}
 	if doc.JWKSURI == "" {
@@ -234,11 +234,14 @@ func fetchJWKS(ctx context.Context, client *http.Client, url string) (jwk.Set, e
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("auth: jwks %s: status %d", url, resp.StatusCode)
 	}
-	return jwk.ParseReader(resp.Body)
+	return jwk.ParseReader(io.LimitReader(resp.Body, maxProviderBody))
 }
 
+// maxProviderBody caps what we read from the issuer's discovery and JWKS answers.
+const maxProviderBody = 1 << 20
+
 // verify parses and validates a raw token: signature (against the current
-// JWKS), issuer, expiry and, when audience is set, aud.
+// JWKS), issuer, expiry and aud.
 func (v *Verifier) verify(ctx context.Context, raw, audience string) (jwt.Token, error) {
 	set, err := v.keys(ctx)
 	if err != nil {
@@ -249,9 +252,7 @@ func (v *Verifier) verify(ctx context.Context, raw, audience string) (jwt.Token,
 		jwt.WithValidate(true),
 		jwt.WithIssuer(v.issuer),
 		jwt.WithAcceptableSkew(30 * time.Second),
-	}
-	if audience != "" {
-		opts = append(opts, jwt.WithAudience(audience))
+		jwt.WithAudience(audience),
 	}
 	return jwt.ParseString(raw, opts...)
 }

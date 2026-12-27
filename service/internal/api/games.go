@@ -3,8 +3,10 @@ package api
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"log"
 	"net/http"
+	"strings"
 
 	"github.com/521studios/membership-service/internal/store"
 )
@@ -119,18 +121,21 @@ func (s *server) putGame(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("id")
-	var b putBody
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, MaxBody)).Decode(&b); err != nil {
+	b, err := decodeBody(w, r)
+	if err != nil {
 		var tooBig *http.MaxBytesError
 		if errors.As(err, &tooBig) {
+			log.Printf("put game: client=%s game=%s refused: body over %d bytes", client, id, MaxBody)
 			writeError(w, http.StatusRequestEntityTooLarge, "body_too_large")
 			return
 		}
+		log.Printf("put game: client=%s game=%s refused: %v", client, id, err)
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_body", "error_description": err.Error()})
 		return
 	}
 	g := store.Game{ID: id, Name: b.Name, GMSub: b.GMSub, ArchivedAt: b.ArchivedAt, Version: b.Version, Characters: b.Characters}
 	if msg := validate(g, b.Profiles); msg != "" {
+		log.Printf("put game: client=%s game=%s refused: %s", client, id, msg)
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_game", "error_description": msg})
 		return
 	}
@@ -156,6 +161,22 @@ func (s *server) putGame(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// decodeBody reads exactly one JSON value of at most MaxBody bytes.
+func decodeBody(w http.ResponseWriter, r *http.Request) (putBody, error) {
+	var b putBody
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, MaxBody))
+	if err := dec.Decode(&b); err != nil {
+		return b, err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		if err == nil {
+			err = errors.New("data after the JSON body")
+		}
+		return b, err
+	}
+	return b, nil
+}
+
 // validate returns why g can't be stored, or "". Names may be blank or long
 // and positions null: Rails doesn't check them, and refusing would make that
 // game impossible to change.
@@ -165,23 +186,21 @@ func validate(g store.Game, profiles []profileIn) string {
 		return "the game id must be all digits"
 	case g.Version <= 0:
 		return "version must be a positive integer"
-	case g.GMSub == "":
+	case blank(g.GMSub):
 		return "gm_sub is required"
 	}
 	seen := map[string]bool{}
+	members := map[string]bool{g.GMSub: true}
 	for _, c := range g.Characters {
 		switch {
-		case c.ID == "":
+		case blank(c.ID):
 			return "every character needs an id"
 		case seen[c.ID]:
 			return "character id " + c.ID + " appears twice"
-		case c.OwnerSub == "":
+		case blank(c.OwnerSub):
 			return "character " + c.ID + " has no owner_sub"
 		}
 		seen[c.ID] = true
-	}
-	members := map[string]bool{g.GMSub: true}
-	for _, c := range g.Characters {
 		members[c.OwnerSub] = true
 	}
 	sent := map[string]bool{}
@@ -201,6 +220,8 @@ func validate(g store.Game, profiles []profileIn) string {
 	}
 	return ""
 }
+
+func blank(s string) bool { return strings.TrimSpace(s) == "" }
 
 func digits(s string) bool {
 	if s == "" {

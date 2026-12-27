@@ -399,3 +399,20 @@ func (tp *testProvider) mintNoExp(t *testing.T, aud string) string {
 func (v *Verifier) Verify(ctx context.Context, raw string) (jwt.Token, error) {
 	return v.verify(ctx, raw, "encounter-builder-web")
 }
+
+// A discovery document that is unreadable, or names no JWKS, leaves the token unjudged.
+func TestVerify_BadDiscovery(t *testing.T) {
+	for _, body := range []string{"not json", "{}"} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(body))
+		}))
+		v, err := NewVerifier(context.Background(), Config{Issuer: srv.URL})
+		if err != nil {
+			t.Fatalf("%q: NewVerifier: %v", body, err)
+		}
+		if _, err := v.Verify(context.Background(), "x.y.z"); !errors.Is(err, ErrUnavailable) {
+			t.Errorf("%q: got %v, want ErrUnavailable", body, err)
+		}
+		srv.Close()
+	}
+}

@@ -32,8 +32,6 @@ type Config struct {
 	Issuer string
 	// JWKSURL overrides discovery (mainly for tests). Empty = discover from Issuer.
 	JWKSURL string
-	// HTTPClient is used for discovery + JWKS fetch. nil = one that times out after fetchTimeout.
-	HTTPClient *http.Client
 }
 
 // Verifier validates bearer tokens against a cached JWKS. jwksURL is resolved
@@ -70,13 +68,7 @@ func NewVerifier(ctx context.Context, cfg Config) (*Verifier, error) {
 	if cfg.Issuer == "" {
 		return nil, errors.New("auth: Issuer is required")
 	}
-	httpClient := cfg.HTTPClient
-	if httpClient == nil {
-		httpClient = &http.Client{Timeout: fetchTimeout}
-	}
-	capped := *httpClient
-	capped.Transport = capBodies{capped.Transport}
-	httpClient = &capped
+	httpClient := &http.Client{Timeout: fetchTimeout, Transport: capBodies{http.DefaultTransport}}
 	// The JWKS cache's background refresh goroutine lives for the ctx passed to
 	// NewCache. Callers hand us a short startup-timeout ctx, which would kill that
 	// goroutine ~30s after boot and freeze key rotation — so detach it (keep
@@ -245,11 +237,7 @@ func fetchJWKS(ctx context.Context, client *http.Client, url string) (jwk.Set, e
 type capBodies struct{ rt http.RoundTripper }
 
 func (c capBodies) RoundTrip(r *http.Request) (*http.Response, error) {
-	rt := c.rt
-	if rt == nil {
-		rt = http.DefaultTransport
-	}
-	resp, err := rt.RoundTrip(r)
+	resp, err := c.rt.RoundTrip(r)
 	if err == nil {
 		resp.Body = struct {
 			io.Reader

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -412,6 +413,37 @@ func TestVerify_BadDiscovery(t *testing.T) {
 		}
 		if _, err := v.Verify(context.Background(), "x.y.z"); !errors.Is(err, ErrUnavailable) {
 			t.Errorf("%q: got %v, want ErrUnavailable", body, err)
+		}
+		srv.Close()
+	}
+}
+
+// An issuer answer over 1 MiB is cut off, so it no longer parses.
+func TestVerify_OversizedIssuerAnswer(t *testing.T) {
+	pad := strings.Repeat("x", 2<<20)
+	for _, big := range []string{"discovery", "jwks"} {
+		var srv *httptest.Server
+		srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/keys" {
+				doc := `{"keys":[]}`
+				if big == "jwks" {
+					doc = `{"keys":[],"pad":"` + pad + `"}`
+				}
+				_, _ = w.Write([]byte(doc))
+				return
+			}
+			doc := `{"jwks_uri":"` + srv.URL + `/keys"}`
+			if big == "discovery" {
+				doc = `{"jwks_uri":"` + srv.URL + `/keys","pad":"` + pad + `"}`
+			}
+			_, _ = w.Write([]byte(doc))
+		}))
+		v, err := NewVerifier(context.Background(), Config{Issuer: srv.URL})
+		if err != nil {
+			t.Fatalf("%s: NewVerifier: %v", big, err)
+		}
+		if _, err := v.Verify(context.Background(), "x.y.z"); !errors.Is(err, ErrUnavailable) {
+			t.Errorf("%s: got %v, want ErrUnavailable", big, err)
 		}
 		srv.Close()
 	}

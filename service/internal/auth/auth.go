@@ -74,6 +74,9 @@ func NewVerifier(ctx context.Context, cfg Config) (*Verifier, error) {
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: fetchTimeout}
 	}
+	capped := *httpClient
+	capped.Transport = capBodies{capped.Transport}
+	httpClient = &capped
 	// The JWKS cache's background refresh goroutine lives for the ctx passed to
 	// NewCache. Callers hand us a short startup-timeout ctx, which would kill that
 	// goroutine ~30s after boot and freeze key rotation — so detach it (keep
@@ -162,7 +165,7 @@ func discoverJWKS(ctx context.Context, client *http.Client, issuer string) (stri
 	var doc struct {
 		JWKSURI string `json:"jwks_uri"`
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, maxProviderBody)).Decode(&doc); err != nil {
+	if err := json.NewDecoder(resp.Body).Decode(&doc); err != nil {
 		return "", fmt.Errorf("auth: decode discovery: %w", err)
 	}
 	if doc.JWKSURI == "" {
@@ -234,11 +237,27 @@ func fetchJWKS(ctx context.Context, client *http.Client, url string) (jwk.Set, e
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("auth: jwks %s: status %d", url, resp.StatusCode)
 	}
-	return jwk.ParseReader(io.LimitReader(resp.Body, maxProviderBody))
+	return jwk.ParseReader(resp.Body)
 }
 
-// maxProviderBody caps what we read from the issuer's discovery and JWKS answers.
-const maxProviderBody = 1 << 20
+// capBodies cuts every issuer answer (discovery, and JWKS fetched by us or by
+// the cache) off at 1 MiB, so a broken issuer can't fill the Lambda's memory.
+type capBodies struct{ rt http.RoundTripper }
+
+func (c capBodies) RoundTrip(r *http.Request) (*http.Response, error) {
+	rt := c.rt
+	if rt == nil {
+		rt = http.DefaultTransport
+	}
+	resp, err := rt.RoundTrip(r)
+	if err == nil {
+		resp.Body = struct {
+			io.Reader
+			io.Closer
+		}{io.LimitReader(resp.Body, 1<<20), resp.Body}
+	}
+	return resp, err
+}
 
 // verify parses and validates a raw token: signature (against the current
 // JWKS), issuer, expiry and aud.

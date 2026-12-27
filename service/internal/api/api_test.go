@@ -305,15 +305,16 @@ func TestPutGameValidation(t *testing.T) {
 		return strings.Replace(validPut, from, to, 1)
 	}
 	for name, tc := range map[string]struct{ path, body string }{
-		"id not digits":       {"/api/membership/games/abc", validPut},
-		"id with sign":        {"/api/membership/games/-1", validPut},
-		"version zero":        {"", edit(`"version":4`, `"version":0`)},
-		"version negative":    {"", edit(`"version":4`, `"version":-4`)},
-		"version fractional":  {"", edit(`"version":4`, `"version":4.5`)},
-		"version missing":     {"", edit(`"version":4,`, ``)},
-		"no gm":               {"", edit(`"gm_sub":"gm"`, `"gm_sub":""`)},
-		"blank gm":            {"", edit(`"gm_sub":"gm"`, `"gm_sub":" "`)},
-		"blank owner":         {"", edit(`"owner_sub":"a"`, `"owner_sub":"\t"`)},
+		"id not digits":      {"/api/membership/games/abc", validPut},
+		"id with sign":       {"/api/membership/games/-1", validPut},
+		"version zero":       {"", edit(`"version":4`, `"version":0`)},
+		"version negative":   {"", edit(`"version":4`, `"version":-4`)},
+		"version fractional": {"", edit(`"version":4`, `"version":4.5`)},
+		"version missing":    {"", edit(`"version":4,`, ``)},
+		"no gm":              {"", edit(`"gm_sub":"gm"`, `"gm_sub":""`)},
+		// The blank sub has a profile, so only the blank check refuses these.
+		"blank gm":            {"", strings.NewReplacer(`"gm_sub":"gm"`, `"gm_sub":" "`, `{"sub":"a"`, `{"sub":" ","username":""},{"sub":"a"`).Replace(validPut)},
+		"blank owner":         {"", strings.NewReplacer(`"owner_sub":"a"`, `"owner_sub":"\t"`, `{"sub":"a"`, `{"sub":"\t"`).Replace(validPut)},
 		"blank character id":  {"", edit(`"id":"1"`, `"id":" "`)},
 		"data after the body": {"", validPut + "x"},
 		"a second object":     {"", validPut + "{}"},

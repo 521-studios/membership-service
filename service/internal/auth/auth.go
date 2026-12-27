@@ -209,7 +209,7 @@ func (v *Verifier) fetchKeys(ctx context.Context) (jwk.Set, error) {
 	if err != nil {
 		return nil, err
 	}
-	if set, err := v.cache.Get(ctx, jwksURL); err == nil {
+	if set, err := v.cache.Get(ctx, jwksURL); err == nil && set.Len() > 0 {
 		return set, nil
 	}
 	// Get never fetches again after a failed first fetch; it stays empty until the

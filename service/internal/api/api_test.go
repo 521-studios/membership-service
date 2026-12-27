@@ -395,7 +395,6 @@ func TestNoStoreAndOriginGate(t *testing.T) {
 	}
 }
 
-// A wrong origin value is logged with the path, quoted, and never the value.
 func TestOriginGateLog(t *testing.T) {
 	var buf bytes.Buffer
 	defer log.SetOutput(log.Writer())

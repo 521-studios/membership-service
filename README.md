@@ -4,7 +4,7 @@ Shared games and members for 521 Studios apps. See CLAUDE.md and 521-architect `
 
 ## Rotating the origin-verify secret
 
-The lets-roll CloudFront distribution sends the secret `membership-service/<env>/origin-verify` as `X-Origin-Verify` on `/api/membership/*`, and the Lambda answers 403 to any request without it. The Lambda reads the secret's AWSCURRENT and AWSPREVIOUS values only at a cold start. So warm instances must be recycled before CloudFront switches to a new value. Never print the value. As of 2026-12-27 the route exists on staging only (infra-frontend #46).
+The lets-roll CloudFront distribution sends the secret `membership-service/<env>/origin-verify` as `X-Origin-Verify` on `/api/membership/*`, and the Lambda answers 403 to any request without it. The Lambda reads the secret's AWSCURRENT and AWSPREVIOUS values only at a cold start. So warm instances must be recycled before CloudFront switches to a new value. Never print the value. As of 2026-12-27 the route is still pending, staging first, in infra-frontend #46.
 
 Set `P=521-Staging-Admin` or `P=521-Production-Admin`, and `ENV=staging` or `ENV=production`. The region is us-east-2.
 

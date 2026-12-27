@@ -310,6 +310,15 @@ func TestVerify_InterimKeysRefetched(t *testing.T) {
 		t.Fatalf("after a failed refetch interimAt is %v old, want a retry in about %v", age, interimRetry)
 	}
 
+	tp.refuseKeys.Store(0)
+	empty := jwk.NewSet()
+	good := tp.keys.Swap(&empty)
+	expire()
+	if _, err := v.Verify(context.Background(), raw); err != nil {
+		t.Fatalf("an empty JWKS replaced the keys: %v", err)
+	}
+	tp.keys.Store(good)
+
 	// A caller whose own ctx ends mid-fetch doesn't back off the refetch for everyone.
 	expire()
 	tp.hangKeys.Store(true)
@@ -401,6 +410,20 @@ func TestVerify_WaiterHonoursOwnContext(t *testing.T) {
 	}
 	if d := time.Since(start); d > time.Second {
 		t.Fatalf("waiter took %v; it should give up on its own 50ms ctx", d)
+	}
+}
+
+// An empty JWKS in the cache is no keys at all: Verify falls through to the
+// interim fetch instead of rejecting every token.
+func TestVerify_EmptyCachedJWKS(t *testing.T) {
+	tp := newTestProvider(t)
+	defer tp.close()
+	empty := jwk.NewSet()
+	good := tp.keys.Swap(&empty)
+	v := tp.verifier(t) // the startup Refresh caches the empty set
+	tp.keys.Store(good)
+	if _, err := v.Verify(context.Background(), tp.mint(t, nil)); err != nil {
+		t.Fatalf("Verify: %v", err)
 	}
 }
 

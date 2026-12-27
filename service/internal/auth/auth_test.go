@@ -30,13 +30,16 @@ type testProvider struct {
 	signKey  jwk.Key // private, kid set
 	audience string
 
-	down        atomic.Bool   // discovery 503s while set
-	stall       chan struct{} // if non-nil, discovery blocks until closed
-	discoveries atomic.Int32  // discovery requests served
-	refuseKeys  atomic.Int32  // this many key requests get a 429
+	down        atomic.Bool             // discovery 503s while set
+	stall       chan struct{}           // if non-nil, discovery blocks until closed
+	discoveries atomic.Int32            // discovery requests served
+	refuseKeys  atomic.Int32            // this many key requests get a 429
+	keys        atomic.Pointer[jwk.Set] // the public set the JWKS endpoint serves
 }
 
-func newTestProvider(t *testing.T) *testProvider {
+// rotate swaps in a new signing key; the JWKS endpoint serves only its public
+// half. signKey is not atomic: call it only from the test goroutine.
+func (tp *testProvider) rotate(t *testing.T, kid string) {
 	t.Helper()
 	raw, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
@@ -46,7 +49,7 @@ func newTestProvider(t *testing.T) *testProvider {
 	if err != nil {
 		t.Fatalf("jwk from raw: %v", err)
 	}
-	_ = priv.Set(jwk.KeyIDKey, "test-key-1")
+	_ = priv.Set(jwk.KeyIDKey, kid)
 	_ = priv.Set(jwk.AlgorithmKey, jwa.RS256)
 	pub, err := priv.PublicKey()
 	if err != nil {
@@ -54,8 +57,14 @@ func newTestProvider(t *testing.T) *testProvider {
 	}
 	pubSet := jwk.NewSet()
 	_ = pubSet.AddKey(pub)
+	tp.signKey = priv
+	tp.keys.Store(&pubSet)
+}
 
-	tp := &testProvider{signKey: priv, audience: "encounter-builder-web"}
+func newTestProvider(t *testing.T) *testProvider {
+	t.Helper()
+	tp := &testProvider{audience: "encounter-builder-web"}
+	tp.rotate(t, "test-key-1")
 	mux := http.NewServeMux()
 	mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, r *http.Request) {
 		tp.discoveries.Add(1)
@@ -80,7 +89,7 @@ func newTestProvider(t *testing.T) *testProvider {
 			w.WriteHeader(http.StatusTooManyRequests)
 			return
 		}
-		_ = json.NewEncoder(w).Encode(pubSet)
+		_ = json.NewEncoder(w).Encode(*tp.keys.Load())
 	})
 	tp.server = httptest.NewServer(mux)
 	tp.issuer = tp.server.URL
@@ -261,6 +270,40 @@ func TestVerify_KeyFetchRefused(t *testing.T) {
 				t.Fatalf("second: got %v, want %v", err, c.want)
 			}
 		})
+	}
+}
+
+// With the cache empty after a failed first fetch, the interim keys are fetched
+// again once interimTTL passes, so a rotation is seen without a cold start.
+// Time passes by backdating interimAt (the test holds no request, so no sem).
+func TestVerify_InterimKeysRefetched(t *testing.T) {
+	tp := newTestProvider(t)
+	defer tp.close()
+	tp.refuseKeys.Store(1) // the startup Refresh fails; the cache stays empty
+	v := tp.verifier(t)
+	if _, err := v.Verify(context.Background(), tp.mint(t, nil)); err != nil {
+		t.Fatalf("first: %v", err)
+	}
+	expire := func() { v.interimAt = time.Now().Add(-interimTTL - time.Second) }
+
+	tp.rotate(t, "test-key-2")
+	raw := tp.mint(t, nil)
+	if _, err := v.Verify(context.Background(), raw); err == nil {
+		t.Fatal("new key accepted before interimTTL passed")
+	}
+	expire()
+	if _, err := v.Verify(context.Background(), raw); err != nil {
+		t.Fatalf("after interimTTL: %v", err)
+	}
+
+	// A failed refetch keeps the keys it has, and waits a TTL before the next try.
+	expire()
+	tp.refuseKeys.Store(1000)
+	if _, err := v.Verify(context.Background(), raw); err != nil {
+		t.Fatalf("refetch refused: %v", err)
+	}
+	if time.Since(v.interimAt) > time.Minute {
+		t.Fatal("a failed refetch did not reset interimAt")
 	}
 }
 

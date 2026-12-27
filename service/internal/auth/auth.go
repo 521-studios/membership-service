@@ -47,8 +47,20 @@ type Verifier struct {
 	cache      *jwk.Cache
 	sem        chan struct{}
 	jwksURL    string
-	interim    jwk.Set // held by sem; used while cache is empty (fetchKeys)
+	interim    jwk.Set   // held by sem; used while cache is empty (fetchKeys)
+	interimAt  time.Time // held by sem; when interim was fetched
 }
+
+// interimTTL is how long fetchKeys serves interim before fetching it again, the
+// cache's own refresh interval, so a key rotation is seen as soon as it would be
+// with a healthy cache.
+const interimTTL = 15 * time.Minute
+
+// logSink reports the cache's background refresh failures, which jwx
+// otherwise drops.
+type logSink struct{}
+
+func (logSink) Error(err error) { slog.Warn("auth: background JWKS refresh failed", "err", err) }
 
 // fetchTimeout bounds every fetch from the provider. The cache's background
 // refresh has no other deadline, and while it hangs, cache.Get waits for it
@@ -76,7 +88,7 @@ func NewVerifier(ctx context.Context, cfg Config) (*Verifier, error) {
 	v := &Verifier{
 		issuer:     cfg.Issuer,
 		httpClient: httpClient,
-		cache:      jwk.NewCache(context.WithoutCancel(ctx)),
+		cache:      jwk.NewCache(context.WithoutCancel(ctx), jwk.WithErrSink(logSink{})),
 		sem:        make(chan struct{}, 1),
 	}
 
@@ -206,12 +218,17 @@ func (v *Verifier) fetchKeys(ctx context.Context) (jwk.Set, error) {
 		return nil, ctx.Err()
 	}
 	defer func() { <-v.sem }()
-	if v.interim == nil {
+	if v.interim == nil || time.Since(v.interimAt) > interimTTL {
 		set, err := fetchJWKS(ctx, v.httpClient, jwksURL)
-		if err != nil {
+		switch {
+		case err == nil:
+			v.interim, v.interimAt = set, time.Now()
+		case v.interim == nil:
 			return nil, err
+		default: // keep the keys we have and try again a TTL later, not on every request
+			v.interimAt = time.Now()
+			slog.Warn("auth: JWKS refetch failed; keeping the previous keys", "jwks", jwksURL, "err", err)
 		}
-		v.interim = set
 	}
 	return v.interim, nil
 }

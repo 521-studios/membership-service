@@ -91,6 +91,11 @@ func requireOrigin(accepted [][]byte, next http.Handler) http.Handler {
 			ok |= subtle.ConstantTimeCompare(got, want)
 		}
 		if ok != 1 {
+			// A wrong value, not a missing one, means CloudFront and the secret
+			// disagree (a rotation gone wrong). Never log the value.
+			if len(got) > 0 {
+				log.Printf("origin gate: X-Origin-Verify did not match (%s)", r.URL.Path)
+			}
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return
 		}

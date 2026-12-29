@@ -339,7 +339,6 @@ func (s *Store) putProfile(ctx context.Context, p Profile) error {
 	return nil
 }
 
-// GameVersion is one stored game, as Versions lists it.
 type GameVersion struct {
 	ID      string `json:"id"`
 	Version int64  `json:"version"`

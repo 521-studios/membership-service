@@ -464,13 +464,13 @@ func TestDeleteGame(t *testing.T) {
 	}
 	for _, target := range []string{"games/10", "games/10?version=0", "games/10?version=-3", "games/10?version=x",
 		"games/10?version=3&version=3", "games/1x?version=3", "games/10?version=99999999999999999999",
-		"games/10?version=3&version=%zz", "games/10?version=+3"} {
+		"games/10?version=3&version=%zz", "games/10?version=%2B3"} {
 		if w := do(h, "DELETE", "/api/membership/"+target, "write", ""); w.Code != 400 || errorCode(t, w) != "invalid_request" {
 			t.Errorf("%s: %d %s", target, w.Code, w.Body)
 		}
 	}
 	w := do(h, "DELETE", "/api/membership/games/10?version=2", "write", "")
-	if w.Code != 409 || !strings.Contains(w.Body.String(), `"stored_version":3`) {
+	if w.Code != 409 || errorCode(t, w) != "stale_version" || !strings.Contains(w.Body.String(), `"stored_version":3`) {
 		t.Errorf("other version: %d %s", w.Code, w.Body)
 	}
 	if _, ok := m.games["10"]; !ok {

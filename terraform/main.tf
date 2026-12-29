@@ -108,7 +108,7 @@ resource "aws_iam_role_policy_attachment" "basic" {
 # is checked as PutItem or DeleteItem.
 data "aws_iam_policy_document" "lambda" {
   statement {
-    actions   = ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:DeleteItem", "dynamodb:Query", "dynamodb:BatchGetItem"]
+    actions   = ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:DeleteItem", "dynamodb:Query", "dynamodb:BatchGetItem", "dynamodb:Scan"]
     resources = [aws_dynamodb_table.members.arn]
   }
   statement {

@@ -7,9 +7,9 @@ Stage 1: Let's Roll is the only writer (`PUT`, `mem:write`); Encounter Builder a
 ## Layout
 ```
 service/cmd/lambda       Lambda entrypoint (Function URL payload v2). Env: ENV, OIDC_ISSUER, TABLE, ORIGIN_VERIFY_SECRET_ID (AWSCURRENT and AWSPREVIOUS accepted)
-service/internal/api     routes under /api/membership: GET games?on_behalf_of=, GET games/{id}?on_behalf_of=, PUT games/{id}, GET healthz. Origin gate first; Cache-Control: no-store on every answer
+service/internal/api     routes under /api/membership: GET games?on_behalf_of=, GET games/{id}?on_behalf_of=, PUT games/{id}, DELETE games/{id}?version=, GET game-versions, GET healthz. Origin gate first; Cache-Control: no-store on every answer
 service/internal/auth    JWKS verifier (copied from dice-service) + Services.Client: X-Service-Token, aud membership-<env>-svc, the route's exact scope (mem:read, mem:write; neither implies the other), exp ≤ 5 min
-service/internal/store   one DynamoDB table: GAME#<id>/META (characters as JSON), USER#<sub>/GAME#<id> ("my games", no attributes), USER#<sub>/PROFILE. All reads consistent. Put is conditional on the version it read and retries; equal version = no write, lower = StaleError; >100 transaction items = ErrTooManyItems, nothing written
+service/internal/store   one DynamoDB table: GAME#<id>/META (characters as JSON), USER#<sub>/GAME#<id> ("my games", no attributes), USER#<sub>/PROFILE. All reads consistent. Put is conditional on the version it read and retries; equal version = no write, lower = StaleError; >100 transaction items = ErrTooManyItems, nothing written. Delete needs the exact stored version (else StaleError) and retries a lost race; Versions is a full consistent Scan of META rows
 .reviewers/              review-loop roster (Go set from dice-service)
 .githooks/pre-commit     gofmt gate (`git config core.hooksPath .githooks`)
 .github/workflows/ci.yml gofmt, vet, test -race
@@ -20,6 +20,7 @@ terraform/               Lambda (arm64) + Function URL, table membership-service
 ## API contract (stage 1)
 - Reads need exactly one non-empty `on_behalf_of` (the user's sub), else 400 `on_behalf_of_required`. Not the GM and owning no character = 404 `{"error":"game_not_found"}`, the same as no game; an unknown path is a plain 404. Archived games still answer by id and drop out of the list.
 - PUT body: `{name, gm_sub, archived_at, version, characters:[{id,name,owner_sub,position}], profiles:[{sub,username,user_id}]}`. Profiles cover exactly the GM and every owner. 400 for a bad id, version ≤ 0, empty gm_sub or owner_sub, a blank or repeated character id; names may be blank or long, position may be null. 413 over 256 KB, 409 `{stale_version, stored_version}`, 422 `too_many_member_changes`, 200 `{version, written}`.
+- After a restore (6gju.17, mem:write, lets-roll's rake membership:prune): `GET game-versions` = 200 `{games:[{id,version}]}`, every game or a 500, never part. `DELETE games/{id}?version=V` deletes only if the stored version is exactly V (the listed one): 200 `{deleted}` (false if already gone), 409 `{stale_version, stored_version}`, 422 `too_many_member_changes`, 400 `invalid_request` for a bad id or anything but one positive version. Profiles stay.
 - 401 `invalid_token`, 403 `insufficient_scope`, 500 for an unreachable issuer or a store error. Never 502/503/504: lets-roll's CloudFront swaps them for its HTML page.
 
 ## Rules

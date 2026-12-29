@@ -37,6 +37,8 @@ type Store interface {
 	Games(ctx context.Context, sub string) ([]store.Game, error)
 	Profiles(ctx context.Context, subs []string) (map[string]store.Profile, error)
 	Put(ctx context.Context, g store.Game, people []store.Profile) (bool, error)
+	Versions(ctx context.Context) ([]store.GameVersion, error)
+	Delete(ctx context.Context, id string, version int64) (bool, error)
 }
 
 type server struct {
@@ -66,6 +68,8 @@ func (s *server) routes() http.Handler {
 	mux.HandleFunc("GET /api/membership/games", s.listGames)
 	mux.HandleFunc("GET /api/membership/games/{id}", s.getGame)
 	mux.HandleFunc("PUT /api/membership/games/{id}", s.putGame)
+	mux.HandleFunc("DELETE /api/membership/games/{id}", s.deleteGame)
+	mux.HandleFunc("GET /api/membership/game-versions", s.gameVersions)
 	mux.HandleFunc("GET /api/membership/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	})

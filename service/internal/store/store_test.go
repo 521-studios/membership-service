@@ -27,6 +27,8 @@ type fake struct {
 	batchSizes  []int            // keys per BatchGetItem call
 	txSizes     []int            // items per transaction
 	queryPage   int              // >0: Query returns pages of this many
+	scanPage    int              // >0: Scan reads this many rows a page, before its filter
+	scanFailAt  int              // >0: that Scan call (counting from 1) fails
 	cancel      string           // non-empty: every transaction is cancelled, this reason on its last item
 	fail        map[string]error // by operation name: that call fails
 	calls       map[string]int
@@ -136,17 +138,57 @@ func (f *fake) BatchGetItem(_ context.Context, in *dynamodb.BatchGetItemInput, _
 	return out, nil
 }
 
-func (f *fake) holds(p *types.Put) bool {
-	row, exists := f.rows[k(p.Item)]
-	switch aws.ToString(p.ConditionExpression) {
+// Scan pages through rows in key order, scanPage rows a page, and applies
+// the filter after reading, as DynamoDB does: a page can come back empty.
+func (f *fake) Scan(_ context.Context, in *dynamodb.ScanInput, _ ...func(*dynamodb.Options)) (*dynamodb.ScanOutput, error) {
+	f.calls["Scan"]++
+	if err := f.fail["Scan"]; err != nil {
+		return nil, err
+	}
+	if f.calls["Scan"] == f.scanFailAt {
+		return nil, errors.New("scan failed")
+	}
+	f.consistent("Scan", in.ConsistentRead)
+	if aws.ToString(in.FilterExpression) != "sk = :meta" || aws.ToString(in.ProjectionExpression) != "pk, version" {
+		panic("unexpected scan")
+	}
+	var ks [][2]string
+	for key := range f.rows {
+		ks = append(ks, key)
+	}
+	sort.Slice(ks, func(i, j int) bool { return ks[i][0]+"\x00"+ks[i][1] < ks[j][0]+"\x00"+ks[j][1] })
+	if in.ExclusiveStartKey != nil {
+		start := k(in.ExclusiveStartKey)
+		for len(ks) > 0 && ks[0][0]+"\x00"+ks[0][1] <= start[0]+"\x00"+start[1] {
+			ks = ks[1:]
+		}
+	}
+	out := &dynamodb.ScanOutput{}
+	if f.scanPage > 0 && len(ks) > f.scanPage {
+		ks = ks[:f.scanPage]
+		out.LastEvaluatedKey = key(ks[len(ks)-1][0], ks[len(ks)-1][1])
+	}
+	meta := in.ExpressionAttributeValues[":meta"].(*types.AttributeValueMemberS).Value
+	for _, key := range ks {
+		if key[1] == meta {
+			row := f.rows[key]
+			out.Items = append(out.Items, map[string]types.AttributeValue{"pk": row["pk"], "version": row["version"]})
+		}
+	}
+	return out, nil
+}
+
+func (f *fake) holds(key [2]string, cond *string, vals map[string]types.AttributeValue) bool {
+	row, exists := f.rows[key]
+	switch aws.ToString(cond) {
 	case "":
 		return true
 	case "attribute_not_exists(pk)":
 		return !exists
 	case "version = :read":
-		return exists && row["version"].(*types.AttributeValueMemberN).Value == p.ExpressionAttributeValues[":read"].(*types.AttributeValueMemberN).Value
+		return exists && row["version"].(*types.AttributeValueMemberN).Value == vals[":read"].(*types.AttributeValueMemberN).Value
 	}
-	panic("unexpected condition " + aws.ToString(p.ConditionExpression))
+	panic("unexpected condition " + aws.ToString(cond))
 }
 
 func (f *fake) TransactWriteItems(_ context.Context, in *dynamodb.TransactWriteItemsInput, _ ...func(*dynamodb.Options)) (*dynamodb.TransactWriteItemsOutput, error) {
@@ -163,11 +205,17 @@ func (f *fake) TransactWriteItems(_ context.Context, in *dynamodb.TransactWriteI
 		return nil, cancelled(len(in.TransactItems), len(in.TransactItems)-1, f.cancel)
 	}
 	for i, it := range in.TransactItems {
-		if it.Put != nil && !f.holds(it.Put) {
-			return nil, cancelled(len(in.TransactItems), i, "ConditionalCheckFailed")
+		ok := true
+		if it.Put != nil {
+			ok = f.holds(k(it.Put.Item), it.Put.ConditionExpression, it.Put.ExpressionAttributeValues)
+		} else if c := aws.ToString(it.Delete.ConditionExpression); c != "" {
+			if c != "version = :read" {
+				panic("unexpected delete condition " + c)
+			}
+			ok = f.holds(k(it.Delete.Key), it.Delete.ConditionExpression, it.Delete.ExpressionAttributeValues)
 		}
-		if it.Delete != nil && it.Delete.ConditionExpression != nil {
-			panic("unexpected delete condition")
+		if !ok {
+			return nil, cancelled(len(in.TransactItems), i, "ConditionalCheckFailed")
 		}
 	}
 	for _, it := range in.TransactItems {
@@ -617,5 +665,152 @@ func TestGamesNone(t *testing.T) {
 	gs, err := newStore(f).Games(context.Background(), "nobody")
 	if err != nil || len(gs) != 0 || len(f.batchSizes) != 0 {
 		t.Errorf("games %v, err %v, batches %v", gs, err, f.batchSizes)
+	}
+}
+
+func TestVersions(t *testing.T) {
+	f := newFake()
+	s := newStore(f)
+	if got, err := s.Versions(context.Background()); err != nil || len(got) != 0 {
+		t.Fatalf("empty table: %v %v", got, err)
+	}
+	put(t, s, game("10", 4, "gm", "a", "b"), Profile{Sub: "a"})
+	put(t, s, game("9", 7, "gm"))
+	put(t, s, game("100", 2, "x"))
+	f.scanPage = 2 // pages that hold only USER# rows come back empty
+	got, err := s.Versions(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []GameVersion{{"9", 7}, {"10", 4}, {"100", 2}}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+	if f.calls["Scan"] < 4 {
+		t.Errorf("Scan calls %d: paging not exercised", f.calls["Scan"])
+	}
+	if len(f.notConsist) > 0 {
+		t.Errorf("reads without ConsistentRead: %v", f.notConsist)
+	}
+	f.fail["Scan"] = errors.New("boom")
+	if got, err := s.Versions(context.Background()); err == nil || got != nil {
+		t.Errorf("failed scan answered %v %v", got, err)
+	}
+	delete(f.fail, "Scan")
+	f.calls["Scan"] = 0
+	f.scanFailAt = 2 // after the first page returned games
+	if got, err := s.Versions(context.Background()); err == nil || got != nil {
+		t.Errorf("failed second page answered %v %v", got, err)
+	}
+	f.scanFailAt = 0
+	for name, v := range map[string]types.AttributeValue{"missing": nil, "bad": &types.AttributeValueMemberN{Value: "x"}} {
+		row := f.rows[k(metaKey("9"))] // GAME#9 is on the second page: the first must not be answered alone
+		if v == nil {
+			delete(row, "version")
+		} else {
+			row["version"] = v
+		}
+		if got, err := s.Versions(context.Background()); err == nil || got != nil {
+			t.Errorf("%s version on a later page answered %v %v", name, got, err)
+		}
+	}
+}
+
+func TestDelete(t *testing.T) {
+	f := newFake()
+	s := newStore(f)
+	ctx := context.Background()
+	put(t, s, game("1", 5, "gm", "a", "b"))
+	put(t, s, game("2", 3, "gm", "a"))
+	var stale *StaleError
+	if _, err := s.Delete(ctx, "1", 4); !errors.As(err, &stale) || stale.Stored != 5 {
+		t.Fatalf("lower version: %v", err)
+	}
+	if _, err := s.Delete(ctx, "1", 6); !errors.As(err, &stale) || stale.Stored != 5 {
+		t.Fatalf("higher version: %v", err)
+	}
+	if d, err := s.Delete(ctx, "1", 5); !d || err != nil {
+		t.Fatalf("delete: %v %v", d, err)
+	}
+	if _, ok, _ := s.Game(ctx, "1"); ok {
+		t.Error("game 1 still there")
+	}
+	if got := mine(f, "a"); !reflect.DeepEqual(got, []string{"2"}) {
+		t.Errorf("a's games %v", got)
+	}
+	if got := mine(f, "b"); len(got) != 0 {
+		t.Errorf("b's games %v", got)
+	}
+	if got := mine(f, "gm"); !reflect.DeepEqual(got, []string{"2"}) {
+		t.Errorf("gm's games %v", got)
+	}
+	if d, err := s.Delete(ctx, "1", 5); d || err != nil {
+		t.Errorf("repeat: %v %v", d, err)
+	}
+}
+
+// A send lands between Delete's read and its transaction: the delete is
+// refused on the re-read, and the new roster stays whole.
+func TestDeleteLosesToSend(t *testing.T) {
+	f := newFake()
+	s := newStore(f)
+	ctx := context.Background()
+	put(t, s, game("1", 5, "gm", "a"))
+	f.beforeTx = func() { put(t, s, game("1", 6, "gm", "a", "c")) }
+	var stale *StaleError
+	if _, err := s.Delete(ctx, "1", 5); !errors.As(err, &stale) || stale.Stored != 6 {
+		t.Fatalf("got %v, want stale 6", err)
+	}
+	if g, ok, _ := s.Game(ctx, "1"); !ok || g.Version != 6 {
+		t.Errorf("game after race: %+v %v", g, ok)
+	}
+	for _, sub := range []string{"gm", "a", "c"} {
+		if got := mine(f, sub); !reflect.DeepEqual(got, []string{"1"}) {
+			t.Errorf("%s's games %v", sub, got)
+		}
+	}
+}
+
+func TestDeleteErrors(t *testing.T) {
+	ctx := context.Background()
+	f := newFake()
+	s := newStore(f)
+	owners := make([]string, MaxTxItems)
+	for i := range owners {
+		owners[i] = fmt.Sprint("p", i)
+	}
+	g := game("1", 5, "gm", owners...)
+	f.rows[k(metaKey("1"))], _ = gameItem(g) // too big to Put; written directly
+	if _, err := s.Delete(ctx, "1", 5); !errors.Is(err, ErrTooManyItems) {
+		t.Errorf("102 items: %v", err)
+	}
+	if len(f.txSizes) != 0 {
+		t.Errorf("transaction sent: %v", f.txSizes)
+	}
+	g.Characters = g.Characters[:MaxTxItems-1] // 101
+	f.rows[k(metaKey("1"))], _ = gameItem(g)
+	if _, err := s.Delete(ctx, "1", 5); !errors.Is(err, ErrTooManyItems) || len(f.txSizes) != 0 {
+		t.Errorf("101 items: %v, transactions %v", err, f.txSizes)
+	}
+	g.Characters = g.Characters[:MaxTxItems-2] // META, the GM and 98 owners: exactly 100
+	f.rows[k(metaKey("1"))], _ = gameItem(g)
+	if d, err := s.Delete(ctx, "1", 5); !d || err != nil || !reflect.DeepEqual(f.txSizes, []int{MaxTxItems}) {
+		t.Errorf("100 items: %v %v, transactions %v", d, err, f.txSizes)
+	}
+	f = newFake()
+	s = newStore(f)
+	put(t, s, game("1", 5, "gm"))
+	f.cancel = "ConditionalCheckFailed"
+	if _, err := s.Delete(ctx, "1", 5); !errors.Is(err, ErrContended) {
+		t.Errorf("always losing: %v", err)
+	}
+	f.cancel = "ThrottlingError"
+	if _, err := s.Delete(ctx, "1", 5); err == nil || errors.Is(err, ErrContended) {
+		t.Errorf("throttled: %v", err)
+	}
+	f.cancel = ""
+	f.fail["GetItem"] = errors.New("boom")
+	if d, err := s.Delete(ctx, "1", 5); d || err == nil {
+		t.Errorf("read failure: %v %v", d, err)
 	}
 }

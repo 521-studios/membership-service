@@ -6,6 +6,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/521studios/membership-service/internal/store"
@@ -158,6 +159,65 @@ func (s *server) putGame(w http.ResponseWriter, r *http.Request) {
 	default:
 		log.Printf("put game: client=%s game=%s version=%d written=%t", client, id, g.Version, written)
 		writeJSON(w, http.StatusOK, map[string]any{"version": g.Version, "written": written})
+	}
+}
+
+// gameVersions: GET /api/membership/game-versions, every stored game and
+// its version, for Let's Roll's prune after a restore (6gju.17). mem:write,
+// so a reader can't list every game.
+func (s *server) gameVersions(w http.ResponseWriter, r *http.Request) {
+	client, ok := s.caller(w, r, scopeWrite)
+	if !ok {
+		return
+	}
+	games, err := s.store.Versions(r.Context())
+	if err != nil {
+		log.Printf("list versions: client=%s: %v", client, err)
+		writeError(w, http.StatusInternalServerError, "store_error")
+		return
+	}
+	log.Printf("list versions: client=%s games=%d", client, len(games))
+	if games == nil {
+		games = []store.GameVersion{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"games": games})
+}
+
+// deleteGame: DELETE /api/membership/games/{id}?version=V removes a game a
+// restore lost (6gju.17), only if its stored version is still exactly V,
+// the one game-versions listed. Anything else is a 409.
+func (s *server) deleteGame(w http.ResponseWriter, r *http.Request) {
+	client, ok := s.caller(w, r, scopeWrite)
+	if !ok {
+		return
+	}
+	id := r.PathValue("id")
+	vs := r.URL.Query()["version"]
+	var version int64
+	err := errors.New("exactly one version is required")
+	if len(vs) == 1 && digits(vs[0]) {
+		version, err = strconv.ParseInt(vs[0], 10, 64)
+	}
+	if !digits(id) || err != nil || version <= 0 {
+		log.Printf("delete game: client=%s game=%s refused: bad id or version %q", client, id, vs)
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_request", "error_description": "an all-digit game id and exactly one positive version are required"})
+		return
+	}
+	deleted, err := s.store.Delete(r.Context(), id, version)
+	var stale *store.StaleError
+	switch {
+	case errors.As(err, &stale):
+		log.Printf("delete game: client=%s game=%s version=%d refused: stored %d", client, id, version, stale.Stored)
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "stale_version", "stored_version": stale.Stored})
+	case errors.Is(err, store.ErrTooManyItems):
+		log.Printf("delete game: client=%s game=%s version=%d refused: too many members", client, id, version)
+		writeError(w, http.StatusUnprocessableEntity, "too_many_member_changes")
+	case err != nil:
+		log.Printf("delete game: client=%s game=%s version=%d: %v", client, id, version, err)
+		writeError(w, http.StatusInternalServerError, "store_error")
+	default:
+		log.Printf("delete game: client=%s game=%s version=%d deleted=%t", client, id, version, deleted)
+		writeJSON(w, http.StatusOK, map[string]bool{"deleted": deleted})
 	}
 }
 

@@ -42,11 +42,12 @@ var (
 	ErrContended = errors.New("store: game still contended")
 )
 
-// StaleError: the stored game has a higher version than the one sent.
+// StaleError: the stored game's version refuses the request: a Put sent
+// a lower one, or a Delete a different one.
 type StaleError struct{ Stored int64 }
 
 func (e *StaleError) Error() string {
-	return fmt.Sprintf("store: stored version %d is newer", e.Stored)
+	return fmt.Sprintf("store: stored version is %d", e.Stored)
 }
 
 type Character struct {
@@ -123,6 +124,7 @@ type DB interface {
 	Query(context.Context, *dynamodb.QueryInput, ...func(*dynamodb.Options)) (*dynamodb.QueryOutput, error)
 	BatchGetItem(context.Context, *dynamodb.BatchGetItemInput, ...func(*dynamodb.Options)) (*dynamodb.BatchGetItemOutput, error)
 	TransactWriteItems(context.Context, *dynamodb.TransactWriteItemsInput, ...func(*dynamodb.Options)) (*dynamodb.TransactWriteItemsOutput, error)
+	Scan(context.Context, *dynamodb.ScanInput, ...func(*dynamodb.Options)) (*dynamodb.ScanOutput, error)
 }
 
 type Store struct {
@@ -335,6 +337,82 @@ func (s *Store) putProfile(ctx context.Context, p Profile) error {
 		return fmt.Errorf("store: write profile %s: %w", p.Sub, err)
 	}
 	return nil
+}
+
+// GameVersion is one stored game, as Versions lists it.
+type GameVersion struct {
+	ID      string `json:"id"`
+	Version int64  `json:"version"`
+}
+
+// Versions lists every stored game and its version, ordered by id as a
+// number: all of them or an error. For Let's Roll's prune after a restore
+// (6gju.17); a consistent Scan of the whole table, which is small.
+func (s *Store) Versions(ctx context.Context) ([]GameVersion, error) {
+	in := &dynamodb.ScanInput{
+		TableName:                 &s.Table,
+		FilterExpression:          aws.String("sk = :meta"),
+		ProjectionExpression:      aws.String("pk, version"),
+		ExpressionAttributeValues: map[string]types.AttributeValue{":meta": str("META")},
+		ConsistentRead:            aws.Bool(true),
+	}
+	var out []GameVersion
+	for {
+		page, err := s.DB.Scan(ctx, in)
+		if err != nil {
+			return nil, fmt.Errorf("store: list versions: %w", err)
+		}
+		for _, it := range page.Items {
+			pk, _ := getS(it, "pk")
+			v, _, err := getN(it, "version")
+			if err != nil {
+				return nil, fmt.Errorf("store: %s version: %w", pk, err)
+			}
+			out = append(out, GameVersion{ID: strings.TrimPrefix(pk, "GAME#"), Version: v})
+		}
+		if len(page.LastEvaluatedKey) == 0 {
+			break
+		}
+		in.ExclusiveStartKey = page.LastEvaluatedKey
+	}
+	sort.Slice(out, func(i, j int) bool { return NumLess(out[i].ID, out[j].ID) })
+	return out, nil
+}
+
+// Delete removes game id and its "my games" items if its stored version is
+// exactly version (6gju.17). deleted is false, with no error, when there is
+// no such game; another version is a *StaleError. Profiles stay: other games
+// may use them.
+func (s *Store) Delete(ctx context.Context, id string, version int64) (deleted bool, err error) {
+	for range putAttempts {
+		g, exists, err := s.Game(ctx, id)
+		if err != nil || !exists {
+			return false, err
+		}
+		if g.Version != version {
+			return false, &StaleError{Stored: g.Version}
+		}
+		tx := []types.TransactWriteItem{{Delete: &types.Delete{
+			TableName: &s.Table, Key: metaKey(id),
+			ConditionExpression:       aws.String("version = :read"),
+			ExpressionAttributeValues: map[string]types.AttributeValue{":read": &types.AttributeValueMemberN{Value: strconv.FormatInt(version, 10)}},
+		}}}
+		for sub := range g.members() {
+			tx = append(tx, types.TransactWriteItem{Delete: &types.Delete{TableName: &s.Table, Key: mineKey(sub, id)}})
+		}
+		if len(tx) > MaxTxItems {
+			return false, ErrTooManyItems
+		}
+		_, err = s.DB.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{TransactItems: tx})
+		if lostRace(err) {
+			continue // read again: gone, or a send changed the version
+		}
+		if err != nil {
+			return false, fmt.Errorf("store: delete game %s: %w", id, err)
+		}
+		return true, nil
+	}
+	return false, fmt.Errorf("delete game %s after %d attempts: %w", id, putAttempts, ErrContended)
 }
 
 // Profiles returns the stored profiles of subs, by sub. A sub with no

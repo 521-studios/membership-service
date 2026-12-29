@@ -26,6 +26,7 @@ type memStore struct {
 	profErr error
 	putErr  error
 	puts    int
+	delErr  error
 }
 
 func (m *memStore) Game(_ context.Context, id string) (store.Game, bool, error) {
@@ -68,6 +69,29 @@ func (m *memStore) Put(_ context.Context, g store.Game, people []store.Profile) 
 	for _, p := range people {
 		m.people[p.Sub] = p
 	}
+	return true, nil
+}
+
+func (m *memStore) Versions(context.Context) ([]store.GameVersion, error) {
+	var out []store.GameVersion
+	for _, g := range m.games {
+		out = append(out, store.GameVersion{ID: g.ID, Version: g.Version})
+	}
+	return out, m.err
+}
+
+func (m *memStore) Delete(_ context.Context, id string, version int64) (bool, error) {
+	if m.delErr != nil {
+		return false, m.delErr
+	}
+	g, ok := m.games[id]
+	if !ok {
+		return false, nil
+	}
+	if g.Version != version {
+		return false, &store.StaleError{Stored: g.Version}
+	}
+	delete(m.games, id)
 	return true, nil
 }
 
@@ -411,5 +435,63 @@ func TestOriginGateLog(t *testing.T) {
 	got := buf.String()
 	if strings.Count(got, "did not match") != 1 || strings.Contains(got, "s3cret") || strings.Count(got, "\n") != 1 {
 		t.Fatalf("log = %q, want one quoted line without the secret", got)
+	}
+}
+
+func TestGameVersions(t *testing.T) {
+	m, h := newServer()
+	if w := do(h, "GET", "/api/membership/game-versions", "read", ""); w.Code != 403 {
+		t.Errorf("mem:read listed every game: %d", w.Code)
+	}
+	w := do(h, "GET", "/api/membership/game-versions", "write", "")
+	if w.Code != 200 || strings.TrimSpace(w.Body.String()) != `{"games":[{"id":"10","version":3}]}` {
+		t.Errorf("%d %s", w.Code, w.Body)
+	}
+	m.games = map[string]store.Game{}
+	if w := do(h, "GET", "/api/membership/game-versions", "write", ""); strings.TrimSpace(w.Body.String()) != `{"games":[]}` {
+		t.Errorf("empty: %s", w.Body)
+	}
+	m.err = errors.New("boom")
+	if w := do(h, "GET", "/api/membership/game-versions", "write", ""); w.Code != 500 || errorCode(t, w) != "store_error" {
+		t.Errorf("store error: %d %s", w.Code, w.Body)
+	}
+}
+
+func TestDeleteGame(t *testing.T) {
+	m, h := newServer()
+	if w := do(h, "DELETE", "/api/membership/games/10?version=3", "read", ""); w.Code != 403 {
+		t.Errorf("mem:read deleted: %d", w.Code)
+	}
+	for _, target := range []string{"games/10", "games/10?version=0", "games/10?version=-3", "games/10?version=x",
+		"games/10?version=3&version=3", "games/1x?version=3", "games/10?version=99999999999999999999"} {
+		if w := do(h, "DELETE", "/api/membership/"+target, "write", ""); w.Code != 400 || errorCode(t, w) != "invalid_request" {
+			t.Errorf("%s: %d %s", target, w.Code, w.Body)
+		}
+	}
+	w := do(h, "DELETE", "/api/membership/games/10?version=2", "write", "")
+	if w.Code != 409 || !strings.Contains(w.Body.String(), `"stored_version":3`) {
+		t.Errorf("other version: %d %s", w.Code, w.Body)
+	}
+	if _, ok := m.games["10"]; !ok {
+		t.Fatal("deleted on a 409")
+	}
+	if w := do(h, "DELETE", "/api/membership/games/10?version=3", "write", ""); w.Code != 200 || strings.TrimSpace(w.Body.String()) != `{"deleted":true}` {
+		t.Errorf("delete: %d %s", w.Code, w.Body)
+	}
+	if w := do(h, "DELETE", "/api/membership/games/10?version=3", "write", ""); w.Code != 200 || strings.TrimSpace(w.Body.String()) != `{"deleted":false}` {
+		t.Errorf("repeat: %d %s", w.Code, w.Body)
+	}
+	for _, tc := range []struct {
+		err    error
+		status int
+		code   string
+	}{
+		{store.ErrTooManyItems, 422, "too_many_member_changes"},
+		{errors.New("boom"), 500, "store_error"},
+	} {
+		m.delErr = tc.err
+		if w := do(h, "DELETE", "/api/membership/games/10?version=3", "write", ""); w.Code != tc.status || errorCode(t, w) != tc.code {
+			t.Errorf("%v: %d %s", tc.err, w.Code, w.Body)
+		}
 	}
 }

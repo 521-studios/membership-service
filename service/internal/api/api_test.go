@@ -463,7 +463,8 @@ func TestDeleteGame(t *testing.T) {
 		t.Errorf("mem:read deleted: %d", w.Code)
 	}
 	for _, target := range []string{"games/10", "games/10?version=0", "games/10?version=-3", "games/10?version=x",
-		"games/10?version=3&version=3", "games/1x?version=3", "games/10?version=99999999999999999999"} {
+		"games/10?version=3&version=3", "games/1x?version=3", "games/10?version=99999999999999999999",
+		"games/10?version=3&version=%zz", "games/10?version=+3"} {
 		if w := do(h, "DELETE", "/api/membership/"+target, "write", ""); w.Code != 400 || errorCode(t, w) != "invalid_request" {
 			t.Errorf("%s: %d %s", target, w.Code, w.Body)
 		}

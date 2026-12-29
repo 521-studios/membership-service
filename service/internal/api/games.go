@@ -6,6 +6,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 
@@ -192,14 +193,9 @@ func (s *server) deleteGame(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("id")
-	vs := r.URL.Query()["version"]
-	var version int64
-	err := errors.New("exactly one version is required")
-	if len(vs) == 1 && digits(vs[0]) {
-		version, err = strconv.ParseInt(vs[0], 10, 64)
-	}
-	if !digits(id) || err != nil || version <= 0 {
-		log.Printf("delete game: client=%s game=%s refused: bad id or version %q", client, id, vs)
+	version, ok := versionParam(r)
+	if !digits(id) || !ok {
+		log.Printf("delete game: client=%s game=%s refused: bad id or version %q", client, id, r.URL.RawQuery)
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_request", "error_description": "an all-digit game id and exactly one positive version are required"})
 		return
 	}
@@ -219,6 +215,17 @@ func (s *server) deleteGame(w http.ResponseWriter, r *http.Request) {
 		log.Printf("delete game: client=%s game=%s version=%d deleted=%t", client, id, version, deleted)
 		writeJSON(w, http.StatusOK, map[string]bool{"deleted": deleted})
 	}
+}
+
+// versionParam is the query's one positive version. A malformed query is
+// refused, not read around (r.URL.Query() drops the bad pair).
+func versionParam(r *http.Request) (int64, bool) {
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil || len(q["version"]) != 1 || !digits(q["version"][0]) {
+		return 0, false
+	}
+	v, err := strconv.ParseInt(q["version"][0], 10, 64)
+	return v, err == nil && v > 0
 }
 
 // decodeBody reads exactly one JSON value of at most MaxBody bytes.

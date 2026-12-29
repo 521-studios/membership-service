@@ -364,7 +364,10 @@ func (s *Store) Versions(ctx context.Context) ([]GameVersion, error) {
 		}
 		for _, it := range page.Items {
 			pk, _ := getS(it, "pk")
-			v, _, err := getN(it, "version")
+			v, ok, err := getN(it, "version")
+			if err == nil && !ok {
+				err = errors.New("missing")
+			}
 			if err != nil {
 				return nil, fmt.Errorf("store: %s version: %w", pk, err)
 			}

@@ -28,6 +28,7 @@ type fake struct {
 	txSizes     []int            // items per transaction
 	queryPage   int              // >0: Query returns pages of this many
 	scanPage    int              // >0: Scan reads this many rows a page, before its filter
+	scanFailAt  int              // >0: that Scan call (counting from 1) fails
 	cancel      string           // non-empty: every transaction is cancelled, this reason on its last item
 	fail        map[string]error // by operation name: that call fails
 	calls       map[string]int
@@ -143,6 +144,9 @@ func (f *fake) Scan(_ context.Context, in *dynamodb.ScanInput, _ ...func(*dynamo
 	f.calls["Scan"]++
 	if err := f.fail["Scan"]; err != nil {
 		return nil, err
+	}
+	if f.calls["Scan"] == f.scanFailAt {
+		return nil, errors.New("scan failed")
 	}
 	f.consistent("Scan", in.ConsistentRead)
 	if aws.ToString(in.FilterExpression) != "sk = :meta" || aws.ToString(in.ProjectionExpression) != "pk, version" {
@@ -692,6 +696,24 @@ func TestVersions(t *testing.T) {
 	if got, err := s.Versions(context.Background()); err == nil || got != nil {
 		t.Errorf("failed scan answered %v %v", got, err)
 	}
+	delete(f.fail, "Scan")
+	f.calls["Scan"] = 0
+	f.scanFailAt = 2 // after the first page returned games
+	if got, err := s.Versions(context.Background()); err == nil || got != nil {
+		t.Errorf("failed second page answered %v %v", got, err)
+	}
+	f.scanFailAt = 0
+	for name, v := range map[string]types.AttributeValue{"missing": nil, "bad": &types.AttributeValueMemberN{Value: "x"}} {
+		row := f.rows[k(metaKey("9"))] // GAME#9 is on the second page: the first must not be answered alone
+		if v == nil {
+			delete(row, "version")
+		} else {
+			row["version"] = v
+		}
+		if got, err := s.Versions(context.Background()); err == nil || got != nil {
+			t.Errorf("%s version on a later page answered %v %v", name, got, err)
+		}
+	}
 }
 
 func TestDelete(t *testing.T) {
@@ -760,10 +782,20 @@ func TestDeleteErrors(t *testing.T) {
 	g := game("1", 5, "gm", owners...)
 	f.rows[k(metaKey("1"))], _ = gameItem(g) // too big to Put; written directly
 	if _, err := s.Delete(ctx, "1", 5); !errors.Is(err, ErrTooManyItems) {
-		t.Errorf("101 items: %v", err)
+		t.Errorf("102 items: %v", err)
 	}
 	if len(f.txSizes) != 0 {
 		t.Errorf("transaction sent: %v", f.txSizes)
+	}
+	g.Characters = g.Characters[:MaxTxItems-1] // 101
+	f.rows[k(metaKey("1"))], _ = gameItem(g)
+	if _, err := s.Delete(ctx, "1", 5); !errors.Is(err, ErrTooManyItems) || len(f.txSizes) != 0 {
+		t.Errorf("101 items: %v, transactions %v", err, f.txSizes)
+	}
+	g.Characters = g.Characters[:MaxTxItems-2] // META, the GM and 98 owners: exactly 100
+	f.rows[k(metaKey("1"))], _ = gameItem(g)
+	if d, err := s.Delete(ctx, "1", 5); !d || err != nil || !reflect.DeepEqual(f.txSizes, []int{MaxTxItems}) {
+		t.Errorf("100 items: %v %v, transactions %v", d, err, f.txSizes)
 	}
 	f = newFake()
 	s = newStore(f)

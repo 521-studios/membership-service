@@ -7,6 +7,7 @@ Stage 1: Let's Roll is the only writer (`PUT`, `mem:write`); Encounter Builder a
 ## Layout
 ```
 service/cmd/lambda       Lambda entrypoint (Function URL payload v2). Env: ENV, OIDC_ISSUER, TABLE, ORIGIN_VERIFY_SECRET_ID (AWSCURRENT and AWSPREVIOUS accepted)
+service/cmd/forget       one person's data (oh8o9.3.3): lists it as JSON, deletes it with -delete, their games included. Run by hand after lets-roll has deleted them; it refuses while a game someone else runs still names them. Production -delete needs Devon's yes
 service/internal/api     routes under /api/membership: GET games?on_behalf_of=, GET games/{id}?on_behalf_of=, PUT games/{id}, DELETE games/{id}?version=, GET game-versions, GET healthz. Origin gate first; Cache-Control: no-store on every answer
 service/internal/auth    JWKS verifier (copied from dice-service) + Services.Client: X-Service-Token, aud membership-<env>-svc, the route's exact scope (mem:read, mem:write; neither implies the other), exp ≤ 5 min
 service/internal/store   one DynamoDB table: GAME#<id>/META (characters as JSON), USER#<sub>/GAME#<id> ("my games", no attributes), USER#<sub>/PROFILE. All reads consistent. Put is conditional on the version it read and retries; equal version = no write, lower = StaleError; >100 transaction items = ErrTooManyItems, nothing written. Delete needs the exact stored version (else StaleError) and retries a lost race; Versions is a full consistent Scan of META rows

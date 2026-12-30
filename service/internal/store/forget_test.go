@@ -131,6 +131,25 @@ func TestForgetRunAgain(t *testing.T) {
 	}
 }
 
+// A game someone else deleted meanwhile isn't counted, and stops nothing.
+func TestForgetCount(t *testing.T) {
+	ctx := context.Background()
+	f := newFake()
+	s := newStore(f)
+	put(t, s, game("1", 1, "ann"), Profile{Sub: "ann"})
+	put(t, s, game("2", 1, "ann"))
+	p, err := s.Person(ctx, "ann")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Delete(ctx, "1", 1); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := s.Forget(ctx, p); n != 1 || err != nil || len(f.rows) != 0 {
+		t.Errorf("deleted %d, err %v, left %d; want 1, nil, 0", n, err, len(f.rows))
+	}
+}
+
 // A game sent again between its delete and the other rows' keeps its row.
 func TestForgetGameComesBack(t *testing.T) {
 	f := newFake()

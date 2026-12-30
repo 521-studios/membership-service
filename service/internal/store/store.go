@@ -1,7 +1,7 @@
 // Package store keeps games and the people in them in one DynamoDB table
 // (521-architect membership-service.md, "Shape"):
 //
-//	GAME#<id>  / META       name, gm_sub, archived_at, version, characters (JSON)
+//	GAME#<id>  / META       name, gm_sub, archived_at, game_system, version, characters (JSON)
 //	USER#<sub> / GAME#<id>  nothing else: "my games", so a name is never stale
 //	USER#<sub> / PROFILE    username, user_id
 //
@@ -62,6 +62,7 @@ type Game struct {
 	Name       string
 	GMSub      string
 	ArchivedAt *string // as Rails sent it; nil = not archived
+	GameSystem *string // as Rails sent it, never checked; nil = not set
 	Version    int64
 	Characters []Character
 }
@@ -177,6 +178,9 @@ func gameItem(g Game) (map[string]types.AttributeValue, error) {
 	if g.ArchivedAt != nil {
 		item["archived_at"] = str(*g.ArchivedAt)
 	}
+	if g.GameSystem != nil {
+		item["game_system"] = str(*g.GameSystem)
+	}
 	return item, nil
 }
 
@@ -187,6 +191,9 @@ func parseGame(item map[string]types.AttributeValue) (Game, error) {
 	g.GMSub, _ = getS(item, "gm_sub")
 	if a, ok := getS(item, "archived_at"); ok {
 		g.ArchivedAt = &a
+	}
+	if v, ok := getS(item, "game_system"); ok {
+		g.GameSystem = &v
 	}
 	v, _, err := getN(item, "version")
 	if err != nil {

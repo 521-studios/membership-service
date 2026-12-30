@@ -301,6 +301,26 @@ func TestPutGame(t *testing.T) {
 	}
 }
 
+func TestGameSystem(t *testing.T) {
+	_, h := newServer()
+	for i, tc := range []struct{ sent, want string }{
+		{`"game_system":"pf2e",`, `"game_system":"pf2e"`},
+		{``, `"game_system":null`}, // clears the stored value
+		{`"game_system":"not-a-known-system",`, `"game_system":"not-a-known-system"`},
+		{`"game_system":null,`, `"game_system":null`},
+	} {
+		body := strings.Replace(validPut, `"version":4`, fmt.Sprintf(`%s"version":%d`, tc.sent, i+4), 1)
+		if w := do(h, "PUT", "/api/membership/games/10", "write", body); w.Code != 200 {
+			t.Fatalf("put %q: %d %s", tc.sent, w.Code, w.Body)
+		}
+		for _, path := range []string{"/api/membership/games", "/api/membership/games/10"} {
+			if w := do(h, "GET", path+"?on_behalf_of=gm", "read", ""); w.Code != 200 || !strings.Contains(w.Body.String(), tc.want) {
+				t.Errorf("%s after %q: %d %s", path, tc.sent, w.Code, w.Body)
+			}
+		}
+	}
+}
+
 func TestPutGameOutcomes(t *testing.T) {
 	for _, tc := range []struct {
 		err    error

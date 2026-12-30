@@ -214,6 +214,11 @@ func TestForgetErrors(t *testing.T) {
 	f := newFake()
 	s := newStore(f)
 	put(t, s, Game{ID: "1", GMSub: "bob", Version: 1}, Profile{Sub: "ann"})
+	f.fail["BatchGetItem"] = boom // no games: the profile's read fails
+	if _, err := s.Person(context.Background(), "ann"); !errors.Is(err, boom) {
+		t.Errorf("profile read: %v", err)
+	}
+	delete(f.fail, "BatchGetItem")
 	f.fail["TransactWriteItems"] = boom // no games: the rows' own delete fails
 	if _, err := forget(t, s, "ann"); !errors.Is(err, boom) {
 		t.Errorf("own rows: %v", err)

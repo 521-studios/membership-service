@@ -22,7 +22,7 @@ func TestParseArgs(t *testing.T) {
 	if o, err := parseArgs([]string{"-table", "t", "-sub", "7", "-delete"}); err != nil || !o.del {
 		t.Errorf("delete: %+v %v", o, err)
 	}
-	for _, args := range [][]string{{"-table", "t"}, {"-sub", "7"}, {"-table", "t", "-sub", "7", "x", "-delete"}, {"-nope"}} {
+	for _, args := range [][]string{{"-table", "t"}, {"-sub", "7"}, {"-table", "t", "-sub", "7", "x", "-delete"}, {"-table", "t", "-sub", "7", "-nope"}} {
 		if _, err := parseArgs(args); err == nil {
 			t.Errorf("%v: no error", args)
 		}
@@ -160,5 +160,18 @@ func TestListingPlayer(t *testing.T) {
 	want := personJSON{Sub: "ann", Games: []gameJSON{{ID: "7", Name: "G", Role: "player", ArchivedAt: &at, Characters: []store.Character{own}}}}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("got %+v, want %+v", got, want)
+	}
+}
+
+type brokenWriter struct{}
+
+func (brokenWriter) Write([]byte) (int, error) { return 0, errBoom }
+
+// A copy that wasn't written out in full must not look like one.
+func TestRunListNotWritten(t *testing.T) {
+	var errOut bytes.Buffer
+	err := run(context.Background(), &store.Store{DB: &fakeDB{}, Table: "t"}, options{table: "t", sub: "ann"}, brokenWriter{}, &errOut)
+	if !errors.Is(err, errBoom) || errOut.Len() != 0 {
+		t.Errorf("err %v, stderr %q", err, errOut.String())
 	}
 }

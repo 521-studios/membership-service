@@ -302,6 +302,24 @@ func TestPutRoundTrip(t *testing.T) {
 	}
 }
 
+func TestGameSystemRoundTrip(t *testing.T) {
+	s := newStore(newFake())
+	pf2 := "pf2e"
+	for i, want := range []*string{nil, &pf2, nil} { // set, then cleared by a send without it
+		g := game("7", int64(i+1), "gm")
+		g.GameSystem = want
+		put(t, s, g)
+		one, _, err := s.Game(context.Background(), "7")
+		if err != nil || !reflect.DeepEqual(one.GameSystem, want) {
+			t.Errorf("send %d: Game has %v, err %v", i+1, one.GameSystem, err)
+		}
+		list, err := s.Games(context.Background(), "gm")
+		if err != nil || len(list) != 1 || !reflect.DeepEqual(list[0].GameSystem, want) {
+			t.Errorf("send %d: Games has %+v, err %v", i+1, list, err)
+		}
+	}
+}
+
 func TestPutSameVersionTwice(t *testing.T) {
 	f := newFake()
 	s := newStore(f)

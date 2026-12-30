@@ -14,9 +14,14 @@ import (
 )
 
 type gameSummary struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
-	AmGM bool   `json:"am_gm"`
+	ID         string  `json:"id"`
+	Name       string  `json:"name"`
+	AmGM       bool    `json:"am_gm"`
+	GameSystem *string `json:"game_system"`
+}
+
+func summarize(g store.Game, sub string) gameSummary {
+	return gameSummary{ID: g.ID, Name: g.Name, AmGM: g.GMSub == sub, GameSystem: g.GameSystem}
 }
 
 type characterOut struct {
@@ -52,7 +57,7 @@ func (s *server) listGames(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]gameSummary, 0, len(games))
 	for _, g := range games {
-		out = append(out, gameSummary{ID: g.ID, Name: g.Name, AmGM: g.GMSub == sub})
+		out = append(out, summarize(g, sub))
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -92,7 +97,7 @@ func (s *server) getGame(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	g.SortCharacters()
-	out := gameOut{gameSummary: gameSummary{ID: g.ID, Name: g.Name, AmGM: g.GMSub == sub}, Characters: make([]characterOut, 0, len(g.Characters))}
+	out := gameOut{gameSummary: summarize(g, sub), Characters: make([]characterOut, 0, len(g.Characters))}
 	for _, c := range g.Characters {
 		out.Characters = append(out.Characters, characterOut{ID: c.ID, Name: c.Name, OwnerSub: c.OwnerSub, Username: people[c.OwnerSub].Username, Position: c.Position})
 	}
@@ -109,6 +114,7 @@ type putBody struct {
 	Name       string            `json:"name"`
 	GMSub      string            `json:"gm_sub"`
 	ArchivedAt *string           `json:"archived_at"`
+	GameSystem *string           `json:"game_system"`
 	Version    int64             `json:"version"`
 	Characters []store.Character `json:"characters"`
 	Profiles   []profileIn       `json:"profiles"`
@@ -135,7 +141,7 @@ func (s *server) putGame(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_body", "error_description": err.Error()})
 		return
 	}
-	g := store.Game{ID: id, Name: b.Name, GMSub: b.GMSub, ArchivedAt: b.ArchivedAt, Version: b.Version, Characters: b.Characters}
+	g := store.Game{ID: id, Name: b.Name, GMSub: b.GMSub, ArchivedAt: b.ArchivedAt, GameSystem: b.GameSystem, Version: b.Version, Characters: b.Characters}
 	if msg := validate(g, b.Profiles); msg != "" {
 		log.Printf("put game: client=%s game=%s refused: %s", client, id, msg)
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_game", "error_description": msg})

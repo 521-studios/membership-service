@@ -74,11 +74,15 @@ func (f *fake) Query(_ context.Context, in *dynamodb.QueryInput, _ ...func(*dyna
 		return nil, err
 	}
 	f.consistent("Query", in.ConsistentRead)
-	if aws.ToString(in.KeyConditionExpression) != "pk = :pk AND begins_with(sk, :g)" {
+	pk := in.ExpressionAttributeValues[":pk"].(*types.AttributeValueMemberS).Value
+	prefix := ""
+	switch aws.ToString(in.KeyConditionExpression) {
+	case "pk = :pk":
+	case "pk = :pk AND begins_with(sk, :g)":
+		prefix = in.ExpressionAttributeValues[":g"].(*types.AttributeValueMemberS).Value
+	default:
 		panic("unexpected key condition")
 	}
-	pk := in.ExpressionAttributeValues[":pk"].(*types.AttributeValueMemberS).Value
-	prefix := in.ExpressionAttributeValues[":g"].(*types.AttributeValueMemberS).Value
 	var ks [][2]string
 	for key := range f.rows {
 		if key[0] == pk && strings.HasPrefix(key[1], prefix) {

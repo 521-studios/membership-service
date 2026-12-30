@@ -17,12 +17,12 @@ import (
 type Person struct {
 	Sub     string
 	Profile *Profile
-	Runs    []Game // they are the GM
-	Plays   []Game // they only own characters
+	Runs    []Game
+	Plays   []Game
 	// Rows counts their USER# items, those whose game is gone included.
 	Rows int
 
-	keys []map[string]types.AttributeValue
+	keys []map[string]types.AttributeValue // of their rows, less those of games in Runs
 }
 
 // StillPlaysError: games other people run still name the person, so Let's
@@ -38,6 +38,7 @@ func (e *StillPlaysError) Error() string {
 func (s *Store) Person(ctx context.Context, sub string) (Person, error) {
 	p := Person{Sub: sub}
 	var metas []map[string]types.AttributeValue
+	var sks []string
 	hasProfile := false
 	in := &dynamodb.QueryInput{
 		TableName:                 &s.Table,
@@ -52,18 +53,18 @@ func (s *Store) Person(ctx context.Context, sub string) (Person, error) {
 		}
 		for _, it := range out.Items {
 			sk, _ := getS(it, "sk")
-			p.keys = append(p.keys, key("USER#"+sub, sk))
+			p.Rows++
 			if id, ok := strings.CutPrefix(sk, "GAME#"); ok {
 				metas = append(metas, metaKey(id))
 			}
 			hasProfile = hasProfile || sk == "PROFILE"
+			sks = append(sks, sk)
 		}
 		if len(out.LastEvaluatedKey) == 0 {
 			break
 		}
 		in.ExclusiveStartKey = out.LastEvaluatedKey
 	}
-	p.Rows = len(p.keys)
 
 	if hasProfile {
 		found, err := s.Profiles(ctx, []string{sub})
@@ -78,6 +79,7 @@ func (s *Store) Person(ctx context.Context, sub string) (Person, error) {
 	if err != nil {
 		return Person{}, err
 	}
+	runs := map[string]bool{}
 	for _, it := range items {
 		g, err := parseGame(it)
 		if err != nil {
@@ -86,8 +88,14 @@ func (s *Store) Person(ctx context.Context, sub string) (Person, error) {
 		switch {
 		case g.GMSub == sub:
 			p.Runs = append(p.Runs, g)
+			runs["GAME#"+g.ID] = true
 		case g.Member(sub):
 			p.Plays = append(p.Plays, g)
+		}
+	}
+	for _, sk := range sks {
+		if !runs[sk] {
+			p.keys = append(p.keys, key("USER#"+sub, sk))
 		}
 	}
 	for _, games := range [][]Game{p.Runs, p.Plays} {
@@ -97,20 +105,26 @@ func (s *Store) Person(ctx context.Context, sub string) (Person, error) {
 }
 
 // Forget deletes everything p holds: the games they run, for everyone in
-// them, then their own rows. Each game goes only at the version p read, so
-// one handed to another GM meanwhile is a *StaleError, not deleted. It can
-// be run again after a failure, from a new Person.
-func (s *Store) Forget(ctx context.Context, p Person) error {
+// them, then their other rows. Each game goes only at the version p read, so
+// one handed to another GM meanwhile is a *StaleError, not deleted. A game's
+// row goes only with the game: without it, a game Let's Roll sent again would
+// name the person and never be found. games counts the games deleted, on an
+// error too; run it again from a new Person.
+func (s *Store) Forget(ctx context.Context, p Person) (games int, err error) {
 	if len(p.Plays) > 0 {
 		e := &StillPlaysError{}
 		for _, g := range p.Plays {
 			e.GameIDs = append(e.GameIDs, g.ID)
 		}
-		return e
+		return 0, e
 	}
 	for _, g := range p.Runs {
-		if _, err := s.Delete(ctx, g.ID, g.Version); err != nil {
-			return fmt.Errorf("store: forget game %s: %w", g.ID, err)
+		deleted, err := s.Delete(ctx, g.ID, g.Version)
+		if err != nil {
+			return games, fmt.Errorf("store: forget game %s: %w", g.ID, err)
+		}
+		if deleted {
+			games++
 		}
 	}
 	for keys := p.keys; len(keys) > 0; {
@@ -120,9 +134,9 @@ func (s *Store) Forget(ctx context.Context, p Person) error {
 			tx[i].Delete = &types.Delete{TableName: &s.Table, Key: k}
 		}
 		if _, err := s.DB.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{TransactItems: tx}); err != nil {
-			return fmt.Errorf("store: delete items of %s: %w", p.Sub, err)
+			return games, fmt.Errorf("store: delete items of %s: %w", p.Sub, err)
 		}
 		keys = keys[n:]
 	}
-	return nil
+	return games, nil
 }

@@ -18,7 +18,8 @@ func forget(t *testing.T, s *Store, sub string) (Person, error) {
 	if err != nil {
 		t.Fatalf("Person: %v", err)
 	}
-	return p, s.Forget(context.Background(), p)
+	_, err = s.Forget(context.Background(), p)
+	return p, err
 }
 
 // naming returns the rows that hold sub anywhere, keys included.
@@ -110,6 +111,54 @@ func TestForgetHandedOver(t *testing.T) {
 	}
 }
 
+// A failed game delete leaves the person's rows, so a second run finds it.
+func TestForgetRunAgain(t *testing.T) {
+	f := newFake()
+	s := newStore(f)
+	put(t, s, game("1", 1, "ann", "bob"), Profile{Sub: "ann"})
+	put(t, s, game("2", 1, "ann", "bob"))
+	p, err := s.Person(context.Background(), "ann")
+	if err != nil {
+		t.Fatal(err)
+	}
+	put(t, s, game("2", 2, "ann", "bob"))
+	var stale *StaleError
+	if n, err := s.Forget(context.Background(), p); n != 1 || !errors.As(err, &stale) {
+		t.Fatalf("deleted %d, err %v; want 1 and StaleError", n, err)
+	}
+	if _, err := forget(t, s, "ann"); err != nil || len(naming(f, "ann")) != 0 {
+		t.Errorf("run again: %v, left %v", err, naming(f, "ann"))
+	}
+}
+
+// A game sent again between its delete and the other rows' keeps its row.
+func TestForgetGameComesBack(t *testing.T) {
+	f := newFake()
+	s := newStore(f)
+	put(t, s, game("1", 1, "ann"), Profile{Sub: "ann"})
+	f.beforeTx = func() { // the game's delete; the next one is the rows'
+		f.beforeTx = func() { put(t, s, game("1", 2, "ann")) }
+	}
+	if _, err := forget(t, s, "ann"); err != nil {
+		t.Fatal(err)
+	}
+	if got := mine(f, "ann"); !reflect.DeepEqual(got, []string{"1"}) {
+		t.Errorf("ann's games %v: the game that came back can't be found", got)
+	}
+}
+
+// Let's Roll resends the game without them while Person reads.
+func TestPersonLeftMeanwhile(t *testing.T) {
+	f := newFake()
+	s := newStore(f)
+	put(t, s, game("1", 1, "bob", "ann"))
+	f.afterQuery = func() { put(t, s, game("1", 2, "bob", "bob")) }
+	p, err := s.Person(context.Background(), "ann")
+	if err != nil || p.Plays != nil || p.Runs != nil {
+		t.Errorf("%+v %v", p, err)
+	}
+}
+
 // Rows whose game is gone still go, more than one transaction's worth.
 func TestForgetLeftoverRows(t *testing.T) {
 	f := newFake()
@@ -137,7 +186,7 @@ func TestForgetErrors(t *testing.T) {
 		f.fail[op] = boom
 		p, err := s.Person(context.Background(), "ann")
 		if err == nil {
-			err = s.Forget(context.Background(), p)
+			_, err = s.Forget(context.Background(), p)
 		}
 		if !errors.Is(err, boom) || len(f.rows) != n {
 			t.Errorf("%s: err %v, rows %d of %d", op, err, len(f.rows), n)
@@ -152,7 +201,12 @@ func TestForgetErrors(t *testing.T) {
 	}
 	f = newFake()
 	s = newStore(f)
-	put(t, s, game("1", 1, "ann"))
+	put(t, s, game("1", 1, "ann")) // no profile: the games' read fails, not the profile's
+	f.fail["BatchGetItem"] = boom
+	if _, err := s.Person(context.Background(), "ann"); !errors.Is(err, boom) {
+		t.Errorf("games read: %v", err)
+	}
+	delete(f.fail, "BatchGetItem")
 	f.rows[k(metaKey("1"))]["characters"] = str("{")
 	if _, err := s.Person(context.Background(), "ann"); err == nil {
 		t.Error("corrupt game: no error")

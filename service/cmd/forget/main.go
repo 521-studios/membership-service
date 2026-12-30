@@ -78,8 +78,8 @@ func run(ctx context.Context, s *store.Store, o options, stdout, stderr io.Write
 	}
 	verb := "found"
 	if o.del {
-		if err := s.Forget(ctx, p); err != nil {
-			return err
+		if n, err := s.Forget(ctx, p); err != nil {
+			return fmt.Errorf("sub %s on %s: stopped after deleting %d of %d games they run: %w", p.Sub, o.table, n, len(p.Runs), err)
 		}
 		verb = "deleted"
 	} else {
@@ -112,7 +112,7 @@ type profileJSON struct {
 type gameJSON struct {
 	ID         string            `json:"id"`
 	Name       string            `json:"name"`
-	Role       string            `json:"role"` // gm or player
+	Role       string            `json:"role"`
 	ArchivedAt *string           `json:"archived_at"`
 	Characters []store.Character `json:"characters"` // only the person's own
 }

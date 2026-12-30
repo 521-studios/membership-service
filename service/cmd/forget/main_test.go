@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -27,11 +29,16 @@ func TestParseArgs(t *testing.T) {
 	}
 }
 
+var errBoom = errors.New("boom")
+
 // fakeDB holds one game, ann's, with bob in it. Any call it doesn't define
 // panics on the nil DB.
 type fakeDB struct {
 	store.DB
-	writes int
+	writes  int
+	failAt  int // >0: that write fails
+	failGet bool
+	empty   bool
 }
 
 func item(kv ...string) map[string]types.AttributeValue {
@@ -50,6 +57,12 @@ func annsGame() map[string]types.AttributeValue {
 }
 
 func (f *fakeDB) Query(context.Context, *dynamodb.QueryInput, ...func(*dynamodb.Options)) (*dynamodb.QueryOutput, error) {
+	if f.failGet {
+		return nil, errBoom
+	}
+	if f.empty {
+		return &dynamodb.QueryOutput{}, nil
+	}
 	return &dynamodb.QueryOutput{Items: []map[string]types.AttributeValue{
 		item("pk", "USER#ann", "sk", "GAME#1"), item("pk", "USER#ann", "sk", "PROFILE"),
 	}}, nil
@@ -74,6 +87,9 @@ func (f *fakeDB) TransactWriteItems(_ context.Context, in *dynamodb.TransactWrit
 		}
 	}
 	f.writes++
+	if f.writes == f.failAt {
+		return nil, errBoom
+	}
 	return &dynamodb.TransactWriteItemsOutput{}, nil
 }
 
@@ -107,5 +123,42 @@ func TestRun(t *testing.T) {
 	}
 	if db.writes != 2 || out.Len() != 0 || errOut.String() != "sub ann on t: deleted "+counts {
 		t.Errorf("delete: writes %d, stdout %q, stderr %q", db.writes, out.String(), errOut.String())
+	}
+}
+
+func TestRunErrors(t *testing.T) {
+	for _, c := range []struct {
+		db   *fakeDB
+		want string
+	}{
+		{&fakeDB{failGet: true}, ""},
+		{&fakeDB{failAt: 1}, "stopped after deleting 0 of 1 games"},
+		{&fakeDB{failAt: 2}, "stopped after deleting 1 of 1 games"},
+	} {
+		var out, errOut bytes.Buffer
+		err := run(context.Background(), &store.Store{DB: c.db, Table: "t"}, options{table: "t", sub: "ann", del: true}, &out, &errOut)
+		if !errors.Is(err, errBoom) || !strings.Contains(err.Error(), c.want) || errOut.Len() != 0 {
+			t.Errorf("want %q: err %v, stderr %q", c.want, err, errOut.String())
+		}
+	}
+}
+
+func TestRunNobody(t *testing.T) {
+	var out, errOut bytes.Buffer
+	err := run(context.Background(), &store.Store{DB: &fakeDB{empty: true}, Table: "t"}, options{table: "t", sub: "x"}, &out, &errOut)
+	if err != nil || !strings.Contains(out.String(), `"profile": null`) || !strings.Contains(out.String(), `"games": []`) ||
+		errOut.String() != "sub x on t: found profiles=0 games_run=0 games_played=0 user_rows=0\n" {
+		t.Errorf("err %v, stdout %s, stderr %q", err, out.String(), errOut.String())
+	}
+}
+
+func TestListingPlayer(t *testing.T) {
+	at := "2026-12-27T00:00:00Z"
+	own := store.Character{ID: "1", Name: "Mine", OwnerSub: "ann"}
+	got := listing(store.Person{Sub: "ann", Plays: []store.Game{{ID: "7", Name: "G", GMSub: "bob", ArchivedAt: &at,
+		Characters: []store.Character{own, {ID: "2", Name: "Theirs", OwnerSub: "bob"}}}}})
+	want := personJSON{Sub: "ann", Games: []gameJSON{{ID: "7", Name: "G", Role: "player", ArchivedAt: &at, Characters: []store.Character{own}}}}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("got %+v, want %+v", got, want)
 	}
 }

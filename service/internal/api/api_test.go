@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -227,9 +228,21 @@ func TestGetGame(t *testing.T) {
 		}
 	}
 
-	// An owner, not the GM.
-	if w := do(h, "GET", "/api/membership/games/10?on_behalf_of=b", "read", ""); w.Code != 200 || strings.Contains(w.Body.String(), `"am_gm":true`) {
+	// An owner, not the GM, is told the same but for am_gm.
+	w = do(h, "GET", "/api/membership/games/10?on_behalf_of=b", "read", "")
+	want.AmGM = false
+	got = gameOut{}
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || !reflect.DeepEqual(got, want) {
 		t.Errorf("owner: %d %s", w.Code, w.Body)
+	}
+	// A GM with a character is still listed once.
+	g := m.games["10"]
+	g.Characters = append(slices.Clone(g.Characters), store.Character{ID: "12", Name: "GM", OwnerSub: "gm"})
+	m.games["10"] = g
+	w = do(h, "GET", "/api/membership/games/10?on_behalf_of=gm", "read", "")
+	got = gameOut{}
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || len(got.Characters) != 4 || !reflect.DeepEqual(got.People, want.People) {
+		t.Errorf("GM with a character: %d %s", w.Code, w.Body)
 	}
 	// Not in the game, and no such game: the same 404.
 	for _, target := range []string{"/api/membership/games/10?on_behalf_of=stranger", "/api/membership/games/99?on_behalf_of=gm"} {

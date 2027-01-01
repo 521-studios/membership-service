@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -32,9 +33,21 @@ type characterOut struct {
 	Position *int   `json:"position"`
 }
 
+// personOut is the GM or an owner. UserID is their number in Let's Roll, null
+// if they have none.
+type personOut struct {
+	Sub      string `json:"sub"`
+	Username string `json:"username"`
+	UserID   *int64 `json:"user_id"`
+}
+
 type gameOut struct {
 	gameSummary
+	GMSub      string         `json:"gm_sub"`
+	ArchivedAt *string        `json:"archived_at"`
+	Version    int64          `json:"version"`
 	Characters []characterOut `json:"characters"`
+	People     []personOut    `json:"people"` // each once, the GM first
 }
 
 // listGames: GET /api/membership/games?on_behalf_of=<sub>, the person's
@@ -86,9 +99,12 @@ func (s *server) getGame(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "game_not_found")
 		return
 	}
-	subs := make([]string, 0, len(g.Characters))
+	g.SortCharacters()
+	subs := []string{g.GMSub}
 	for _, c := range g.Characters {
-		subs = append(subs, c.OwnerSub)
+		if !slices.Contains(subs, c.OwnerSub) {
+			subs = append(subs, c.OwnerSub)
+		}
 	}
 	people, err := s.store.Profiles(r.Context(), subs)
 	if err != nil {
@@ -96,8 +112,13 @@ func (s *server) getGame(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "store_error")
 		return
 	}
-	g.SortCharacters()
-	out := gameOut{gameSummary: summarize(g, sub), Characters: make([]characterOut, 0, len(g.Characters))}
+	out := gameOut{
+		gameSummary: summarize(g, sub), GMSub: g.GMSub, ArchivedAt: g.ArchivedAt, Version: g.Version,
+		Characters: make([]characterOut, 0, len(g.Characters)),
+	}
+	for _, p := range subs {
+		out.People = append(out.People, personOut{Sub: p, Username: people[p].Username, UserID: people[p].UserID})
+	}
 	for _, c := range g.Characters {
 		out.Characters = append(out.Characters, characterOut{ID: c.ID, Name: c.Name, OwnerSub: c.OwnerSub, Username: people[c.OwnerSub].Username, Position: c.Position})
 	}

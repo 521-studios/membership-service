@@ -199,7 +199,10 @@ func TestListGames(t *testing.T) {
 }
 
 func TestGetGame(t *testing.T) {
-	_, h := newServer()
+	m, h := newServer()
+	one, seven := int64(1), int64(7)
+	m.people["gm"] = store.Profile{Sub: "gm", Username: "greta", UserID: &seven}
+	m.people["a"] = store.Profile{Sub: "a", Username: "alice", UserID: &one}
 	w := do(h, "GET", "/api/membership/games/10?on_behalf_of=gm", "read", "")
 	if w.Code != 200 {
 		t.Fatalf("%d %s", w.Code, w.Body)
@@ -208,16 +211,20 @@ func TestGetGame(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
 		t.Fatal(err)
 	}
-	want := gameOut{gameSummary: gameSummary{ID: "10", Name: "Ten", AmGM: true}, Characters: []characterOut{
+	want := gameOut{gameSummary: gameSummary{ID: "10", Name: "Ten", AmGM: true}, GMSub: "gm", Version: m.games["10"].Version, Characters: []characterOut{
 		{ID: "11", Name: "First", OwnerSub: "a", Username: "alice", Position: pos(0)},
 		{ID: "9", Name: "Null", OwnerSub: "b"},
 		{ID: "10", Name: "Late", OwnerSub: "a", Username: "alice"},
+	}, People: []personOut{ // the GM, who has no character here, and each owner once
+		{Sub: "gm", Username: "greta", UserID: &seven}, {Sub: "a", Username: "alice", UserID: &one}, {Sub: "b"},
 	}}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("got %+v", got)
 	}
-	if !strings.Contains(w.Body.String(), `"position":null`) {
-		t.Errorf("null position missing: %s", w.Body)
+	for _, null := range []string{`"position":null`, `"archived_at":null`, `{"sub":"b","username":"","user_id":null}`} {
+		if !strings.Contains(w.Body.String(), null) {
+			t.Errorf("no %s: %s", null, w.Body)
+		}
 	}
 
 	// An owner, not the GM.
@@ -238,8 +245,8 @@ func TestArchivedGameStillAnswers(t *testing.T) {
 	g := m.games["10"]
 	g.ArchivedAt = &at
 	m.games["10"] = g
-	if w := do(h, "GET", "/api/membership/games/10?on_behalf_of=gm", "read", ""); w.Code != 200 {
-		t.Errorf("archived by id: %d", w.Code)
+	if w := do(h, "GET", "/api/membership/games/10?on_behalf_of=gm", "read", ""); w.Code != 200 || !strings.Contains(w.Body.String(), `"archived_at":"`+at+`"`) {
+		t.Errorf("archived by id: %d %s", w.Code, w.Body)
 	}
 	if w := do(h, "GET", "/api/membership/games?on_behalf_of=gm", "read", ""); strings.TrimSpace(w.Body.String()) != "[]" {
 		t.Errorf("archived listed: %s", w.Body)

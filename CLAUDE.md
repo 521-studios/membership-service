@@ -26,6 +26,6 @@ terraform/               Lambda (arm64) + Function URL, table membership-service
 - 401 `invalid_token`, 403 `insufficient_scope`, 500 for an unreachable issuer or a store error. Never 502/503/504: lets-roll's CloudFront swaps them for its HTML page.
 
 ## Rules
-- Go on ares: `GOFLAGS=-p=4 GOMAXPROCS=4 nice -n 19 ionice -c3 go test ./internal/<pkg>`; check `uptime` and /proc/pressure/memory first (TEAM.md).
+- Go on ares: `GOFLAGS=-p=4 GOMAXPROCS=4 systemd-run --user --scope -q -p MemoryMax=2G -p MemorySwapMax=0 nice -n 19 ionice -c3 go test ./internal/<pkg>`; check `uptime` and /proc/pressure/memory first (TEAM.md).
 - Channel-owned state over locks; a new mutex needs a comment justifying it.
 - Tests use the in-memory fake in `store_test.go`, which honours only the exact condition expressions the store writes. Races are staged with its hooks, not goroutines.

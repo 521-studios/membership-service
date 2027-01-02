@@ -1,6 +1,6 @@
 # membership-service
 
-Shared games and members for 521 Studios apps. See CLAUDE.md and 521-architect `docs/architecture/membership-service.md`.
+Shared games and members for 521 Studios apps. Start with [docs/LANE.md](docs/LANE.md), then CLAUDE.md and 521-architect `docs/architecture/membership-service.md`.
 
 ## Rotating the origin-verify secret
 

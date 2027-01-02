@@ -1,8 +1,8 @@
 # membership-service
 
-Who the GM and players are in each Let's Roll game, for every 521 app. Go Lambda behind `/api/membership/*`. Design: `../521-architect/docs/architecture/membership-service.md`; plan: lets-roll `docs/postgres-retirement.md` (step 1). Epic: `bd_521Studios-6gju`. Lane: 521-membership.
+Who the GM and players are in each Let's Roll game, for every 521 app. Go Lambda behind `/api/membership/*`. Design: `../521-architect/docs/architecture/membership-service.md`; plan: lets-roll `docs/postgres-retirement.md` (step 1). Epic: `bd_521Studios-6gju`. **New here? Read [docs/LANE.md](docs/LANE.md):** who depends on this, releasing and going back, decisions, traps, what comes next.
 
-Stage 1: Let's Roll is the only writer (`PUT`, `mem:write`); Encounter Builder and Party Treasure read (`mem:read`). Every caller is a backend with a service token.
+Stage 1: Let's Roll is the only writer (`PUT`, `DELETE`, `mem:write`); Encounter Builder and Party Treasure read (`mem:read`). Every caller is a backend with a service token.
 
 ## Layout
 ```
